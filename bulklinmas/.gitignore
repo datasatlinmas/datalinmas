@@ -10,3 +10,6 @@ simlinmas/session.json
 
 # data pribadi anggota (hasil export aplikasi & lampiran)
 berkas/
+# laporan/runtime aslinmas
+laporan_aslinmas/
+ringkasan_aslinmas.md
