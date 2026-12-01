@@ -588,6 +588,50 @@ def prepare_rows(rows: list[dict]) -> list[dict]:
     return out
 
 
+def tulis_sheet_aslinmas_user(rows: list[dict], out_dir: Path, ts: str) -> Path:
+    try:
+        import openpyxl
+        from openpyxl.styles import Font, PatternFill, Alignment
+    except Exception as e:
+        raise RuntimeError("openpyxl diperlukan untuk membuat sheet ASLINMAS user") from e
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    path = out_dir / f"aslinmas_user_{ts}.xlsx"
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "aslinmas user"
+
+    headers = ["Nama", "NIK", "Kecamatan", "Desa", "Pass", "Status"]
+    ws.append(headers)
+    for cell in ws[1]:
+        cell.font = Font(bold=True, color="FFFFFF")
+        cell.fill = PatternFill("solid", fgColor="1F4E79")
+        cell.alignment = Alignment(horizontal="center", vertical="center")
+
+    for r in rows:
+        nik = norm_nik(r.get("nik") or "")
+        try:
+            _, pwd = parse_nik_dob(nik)
+        except Exception:
+            pwd = ""
+        ws.append([
+            str(r.get("nama_lengkap") or r.get("nama") or "").strip(),
+            nik,
+            str(r.get("kecamatan") or "").strip(),
+            str(r.get("kelurahan") or r.get("desa") or "").strip(),
+            pwd,
+            str(r.get("status_aslinmas") or r.get("status") or "").strip(),
+        ])
+
+    widths = {"A": 34, "B": 20, "C": 18, "D": 20, "E": 14, "F": 24}
+    for col, w in widths.items():
+        ws.column_dimensions[col].width = w
+    ws.freeze_panes = "A2"
+    ws.auto_filter.ref = f"A1:F{max(1, ws.max_row)}"
+    wb.save(path)
+    return path
+
+
 def save_report(report: dict, out_dir: Path) -> Path:
     out_dir.mkdir(parents=True, exist_ok=True)
     ts = datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -596,29 +640,43 @@ def save_report(report: dict, out_dir: Path) -> Path:
     p_csv = base.with_suffix(".csv")
     p_txt = base.with_suffix(".txt")
 
+    rows = report.get("results") or []
+    # sheet aslinmas user (Nama, NIK, Kecamatan, Desa, Pass, Status)
+    try:
+        p_user = tulis_sheet_aslinmas_user(rows, out_dir, ts)
+        report["aslinmas_user_sheet"] = str(p_user)
+    except Exception as e:
+        log(f"WARN gagal membuat sheet aslinmas user: {e}")
+        report["aslinmas_user_sheet"] = ""
+
     p_json.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    rows = report.get("results") or []
     with p_csv.open("w", encoding="utf-8", newline="") as f:
-        w = csv.DictWriter(f, fieldnames=["status", "nik", "nama", "alasan"])
+        w = csv.DictWriter(f, fieldnames=["status", "nik", "nama", "kecamatan", "desa", "alasan"])
         w.writeheader()
         for r in rows:
             w.writerow({
                 "status": r.get("status", ""),
                 "nik": r.get("nik", ""),
                 "nama": r.get("nama", ""),
+                "kecamatan": r.get("kecamatan", ""),
+                "desa": r.get("desa") or r.get("kelurahan", ""),
                 "alasan": r.get("alasan", ""),
             })
 
     ss = report.get("scan_summary") or {}
+    total_terdaftar = int(ss.get("terdaftar", 0)) if ss else 0
     lines = [
         f"ASLINMAS REPORT {report.get('waktu', '')}",
-        f"Mode   : {report.get('mode', '')}",
-        f"Total  : {report.get('total', 0)}",
-        f"OK     : {report.get('ok', 0)}",
-        f"Skip   : {report.get('skip', 0)}",
-        f"Gagal  : {report.get('gagal', 0)}",
+        f"Mode              : {report.get('mode', '')}",
+        f"Total data        : {report.get('total', 0)}",
+        f"Total terdaftar   : {total_terdaftar}",
+        f"OK                : {report.get('ok', 0)}",
+        f"Skip              : {report.get('skip', 0)}",
+        f"Gagal             : {report.get('gagal', 0)}",
     ]
+    if report.get("aslinmas_user_sheet"):
+        lines.append(f"Sheet ASLINMAS    : {report.get('aslinmas_user_sheet')}")
     if ss:
         lines += [
             "",
@@ -634,7 +692,7 @@ def save_report(report: dict, out_dir: Path) -> Path:
             lines.append(f"- {r.get('nik','')} {r.get('nama','')}: {r.get('alasan','')}")
     else:
         lines.append("- (tidak ada)")
-    lines += ["", "== SKIP =="]
+    lines += ["", "== SKIP / SUDAH TERDAFTAR =="]
     skip_rows = [r for r in rows if r.get("status") == "skip"]
     if skip_rows:
         for r in skip_rows[:300]:
@@ -712,10 +770,15 @@ def proses_daftar(rows: list[dict], delay: float) -> tuple[list[dict], dict]:
 
     # record scan outcomes for terdaftar/gagal cek
     for r, s in scan_rows:
+        base = {
+            "nik": s["nik"], "nama": s["nama"],
+            "kecamatan": r.get("kecamatan", ""),
+            "desa": r.get("desa") or r.get("kelurahan", ""),
+        }
         if s["status"] == "terdaftar":
-            results.append({"status": "skip", "nik": s["nik"], "nama": s["nama"], "alasan": s.get("alasan", "sudah terdaftar")})
+            results.append({**base, "status": "skip", "alasan": s.get("alasan", "sudah terdaftar")})
         elif s["status"] == "gagal":
-            results.append({"status": "gagal", "nik": s["nik"], "nama": s["nama"], "alasan": f"scan: {s.get('alasan','')}"})
+            results.append({**base, "status": "gagal", "alasan": f"scan: {s.get('alasan','')}"})
 
     to_register = [(r, s) for r, s in scan_rows if s["status"] == "belum"]
     log(f"== DAFTAR {len(to_register)} NIK BELUM TERDAFTAR ==")
@@ -729,6 +792,8 @@ def proses_daftar(rows: list[dict], delay: float) -> tuple[list[dict], dict]:
             res = with_retry(lambda r=r, foto=foto, ktp=ktp: register_member(r, foto, ktp, skip_probe=True), percobaan=3, jeda=2.0, nama=f"daftar {nik}")
         except Exception as e:
             res = {"status": "gagal", "nik": nik, "nama": nama, "alasan": str(e)}
+        res.setdefault("kecamatan", r.get("kecamatan", ""))
+        res.setdefault("desa", r.get("desa") or r.get("kelurahan", ""))
         if res["status"] == "ok":
             log(f"  OK: {res.get('alasan','')}")
         elif res["status"] == "skip":
@@ -744,13 +809,15 @@ def proses_daftar(rows: list[dict], delay: float) -> tuple[list[dict], dict]:
 
 def tulis_ringkasan(report: dict, path: Path) -> None:
     ss = report.get("scan_summary") or {}
+    total_terdaftar = int(ss.get("terdaftar", 0)) if ss else 0
     lines = [
         "## Sinkron ASLINMAS",
         "",
         f"- Waktu: **{report.get('waktu','')}**",
         f"- Mode: **{report.get('mode','')}**",
-        f"- Total: **{report.get('total',0)}**",
-        f"- OK: **{report.get('ok',0)}**",
+        f"- Total data: **{report.get('total',0)}**",
+        f"- **Total sudah terdaftar: {total_terdaftar}**",
+        f"- OK (baru terdaftar/berhasil diproses): **{report.get('ok',0)}**",
         f"- Skip/sudah terdaftar: **{report.get('skip',0)}**",
         f"- Gagal: **{report.get('gagal',0)}**",
     ]
@@ -760,6 +827,8 @@ def tulis_ringkasan(report: dict, path: Path) -> None:
             f"- Scan belum: **{ss.get('belum',0)}**",
             f"- Scan gagal cek: **{ss.get('gagal_cek',0)}**",
         ]
+    if report.get("aslinmas_user_sheet"):
+        lines.append(f"- Sheet ASLINMAS user: `{report.get('aslinmas_user_sheet')}`")
     gagal_rows = [r for r in (report.get("results") or []) if r.get("status") == "gagal"]
     if gagal_rows:
         lines += ["", "### Gagal", ""]
@@ -859,17 +928,18 @@ def main() -> int:
                 s = with_retry(lambda r=r: scan_member(r), percobaan=3, jeda=2.0, nama=f"cek {nik}")
             except Exception as e:
                 s = {"status": "gagal", "nik": nik, "nama": nama, "alasan": str(e)}
+            base = {"nik": nik, "nama": nama, "kecamatan": r.get("kecamatan",""), "desa": r.get("desa") or r.get("kelurahan","")}
             if s["status"] == "terdaftar":
                 terdaftar += 1
-                results.append({"status": "ok", "nik": nik, "nama": nama, "alasan": s.get("alasan", "terdaftar")})
+                results.append({**base, "status": "ok", "alasan": s.get("alasan", "terdaftar")})
                 log(f"  TERDAFTAR: {s.get('alasan','')}")
             elif s["status"] == "belum":
                 belum += 1
-                results.append({"status": "skip", "nik": nik, "nama": nama, "alasan": s.get("alasan", "belum terdaftar")})
+                results.append({**base, "status": "skip", "alasan": s.get("alasan", "belum terdaftar")})
                 log(f"  BELUM: {s.get('alasan','')}")
             else:
                 cek_gagal += 1
-                results.append({"status": "gagal", "nik": nik, "nama": nama, "alasan": s.get("alasan", "cek gagal")})
+                results.append({**base, "status": "gagal", "alasan": s.get("alasan", "cek gagal")})
                 log(f"  GAGAL CEK: {s.get('alasan','')}")
             if args.delay > 0 and i < len(rows):
                 time.sleep(args.delay)
@@ -886,6 +956,7 @@ def main() -> int:
         "ok": ok,
         "skip": skip,
         "gagal": gagal,
+        "total_sudah_terdaftar": int((scan_summary or {}).get("terdaftar", 0)),
         "scan_summary": scan_summary,
         "results": results,
     }
@@ -894,6 +965,8 @@ def main() -> int:
     log(f"Laporan JSON: {rp}")
     log(f"Laporan CSV : {rp.with_suffix('.csv')}")
     log(f"Laporan TXT : {rp.with_suffix('.txt')}")
+    if report.get("aslinmas_user_sheet"):
+        log(f"Sheet user  : {report.get('aslinmas_user_sheet')}")
 
     ringkasan_md = HERE / "ringkasan_aslinmas.md"
     tulis_ringkasan(report, ringkasan_md)
