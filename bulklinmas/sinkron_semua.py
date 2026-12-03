@@ -2350,8 +2350,8 @@ ASL_USER_AGENT = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
 
 ASL_DEFAULTS = {
     "agama": "Islam",
-    "provinsi": "Jawa Timur",
-    "kabupaten": "KABUPATEN PONOROGO",
+    "provinsi": "JAWA TIMUR",
+    "kabupaten": "KAB. PONOROGO",
     "tingkat_kepengurusan": "Anggota ASLINMAS",
     "kategori_status": "SATLINMAS",
     "insentif_status": "Tidak Mendapat Insentif",
@@ -4712,6 +4712,246 @@ Laporan: `laporan_status_realtime/status_aslinmas_latest.xlsx`
     return 0
 
 
+def asl_login_anggota(sesi: AslSesi, nik: str, password: str) -> tuple[bool, str]:
+    """Login ke portal anggota ASLINMAS menggunakan NIK/identifier + password DDMMYYYY."""
+    try:
+        sesi.get("https://aslinmas.id/anggota", timeout=45)
+    except Exception:
+        pass
+    token = sesi.xsrf() or sesi.segarkan()
+    body = json.dumps({"identifier": nik, "password": password, "remember": False}).encode("utf-8")
+    try:
+        kode, teks_resp, _ = sesi.post(
+            "https://aslinmas.id/anggota/login",
+            body,
+            headers={
+                "Content-Type": "application/json",
+                "Accept": "application/json, text/html, */*",
+                "X-Requested-With": "XMLHttpRequest",
+                "Referer": "https://aslinmas.id/anggota",
+                "X-XSRF-TOKEN": token,
+            },
+            timeout=45,
+        )
+    except Exception as e:
+        return False, f"login error: {e}"
+    # Verifikasi login: halaman edit harus mengembalikan props anggota
+    try:
+        kode2, html2, _ = sesi.get("https://aslinmas.id/anggota/portal/edit", timeout=45)
+        props = asl_props(html2)
+        anggota = props.get("anggota") or {}
+        if kode2 == 200 and isinstance(anggota, dict) and str(anggota.get("nik") or "").strip() == nik:
+            return True, "ok"
+        # Coba deteksi pesan error JSON
+        if teks_resp.strip().startswith("{"):
+            try:
+                msg = json.loads(teks_resp)
+                err = msg.get("errors") or msg.get("message") or msg
+                return False, f"login ditolak: {str(err)[:180]}"
+            except Exception:
+                pass
+        return False, f"login gagal (http {kode}/{kode2})"
+    except Exception as e:
+        return False, f"verifikasi login error: {e}"
+
+
+def asl_perbaiki_profil_kabupaten(sesi: AslSesi, nik: str, row: dict) -> dict:
+    """Login sebagai anggota dan perbaiki provinsi/kabupaten ke nilai kanonik Ponorogo."""
+    try:
+        _, password = asl_parse_nik_dob(nik)
+    except Exception as e:
+        return {"nik": nik, "status": "GAGAL", "alasan": f"NIK tidak valid: {e}"}
+
+    ok, msg = asl_login_anggota(sesi, nik, password)
+    if not ok:
+        return {"nik": nik, "status": "GAGAL", "alasan": msg}
+
+    # Ambil data profil saat ini
+    try:
+        _, html_edit, _ = sesi.get("https://aslinmas.id/anggota/portal/edit", timeout=45)
+        props = asl_props(html_edit)
+        anggota = props.get("anggota") or {}
+    except Exception as e:
+        return {"nik": nik, "status": "GAGAL", "alasan": f"gagal baca profil: {e}"}
+
+    kab_sebelum = teks(anggota.get("kabupaten")).strip()
+    prov_sebelum = teks(anggota.get("provinsi")).strip()
+    target_kab = "KAB. PONOROGO"
+    target_prov = "JAWA TIMUR"
+
+    if kab_sebelum.upper() == target_kab and prov_sebelum.upper() == target_prov:
+        return {"nik": nik, "status": "SKIP", "alasan": "sudah benar", "kab_sebelum": kab_sebelum}
+
+    data = {
+        "section": "alamat",
+        "provinsi": target_prov,
+        "kabupaten": target_kab,
+        "kecamatan": teks(anggota.get("kecamatan") or row.get("kecamatan")).strip(),
+        "kelurahan": teks(anggota.get("kelurahan") or row.get("desa") or row.get("kelurahan")).strip(),
+        "alamat": teks(anggota.get("alamat") or row.get("alamat")).strip() or "-",
+    }
+    token = sesi.xsrf() or sesi.segarkan()
+    boundary, body = asl_multipart(data, {})
+    try:
+        kode, resp, hdr = sesi.post(
+            "https://aslinmas.id/anggota/portal/edit",
+            body,
+            headers={
+                "Content-Type": f"multipart/form-data; boundary={boundary}",
+                "Accept": "text/html, application/xhtml+xml, application/json",
+                "Referer": "https://aslinmas.id/anggota/portal/edit",
+                "X-XSRF-TOKEN": token,
+            },
+            timeout=60,
+        )
+    except Exception as e:
+        return {"nik": nik, "status": "GAGAL", "alasan": f"post error: {e}", "kab_sebelum": kab_sebelum}
+
+    # Verifikasi
+    try:
+        _, html2, _ = sesi.get("https://aslinmas.id/anggota/portal/edit", timeout=45)
+        a2 = asl_props(html2).get("anggota") or {}
+        kab_sesudah = teks(a2.get("kabupaten")).strip()
+        prov_sesudah = teks(a2.get("provinsi")).strip()
+    except Exception as e:
+        return {"nik": nik, "status": "GAGAL", "alasan": f"verifikasi error: {e}", "kab_sebelum": kab_sebelum}
+
+    if kab_sesudah.upper() == target_kab and prov_sesudah.upper() == target_prov:
+        return {"nik": nik, "status": "OK", "alasan": f"{kab_sebelum} -> {kab_sesudah}",
+                "kab_sebelum": kab_sebelum, "kab_sesudah": kab_sesudah}
+    return {"nik": nik, "status": "GAGAL",
+            "alasan": f"masih belum berubah (http {kode}): {kab_sesudah}",
+            "kab_sebelum": kab_sebelum, "kab_sesudah": kab_sesudah}
+
+
+def proses_perbaiki_aslinmas_kabupaten(remote_diminta: str, rekap: Path, *,
+                                       workers: int = 1, limit: int = 0,
+                                       only_nik: set[str] | None = None) -> int:
+    """Perbaiki kabupaten/provinsi anggota ASLINMAS Ponorogo yang sudah terlanjur salah.
+
+    Login per anggota (password DDMMYYYY dari NIK), lalu update alamat ke
+    provinsi=JAWA TIMUR, kabupaten=KAB. PONOROGO.
+    """
+    judul("PERBAIKI KABUPATEN ASLINMAS (KAB. PONOROGO)")
+    info(f"Waktu mulai : {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+    info(f"Workers     : {workers} (disarankan 1 untuk aman)")
+    rows = _load_rows_cek(rekap, remote_diminta, limit=limit, only_nik=only_nik)
+    if not rows:
+        gagal("Tidak ada data untuk diperbaiki.")
+        return 1
+
+    rows_by_nik = {nik_rapi(r.get("nik")): r for r in rows}
+    nik_list = list(rows_by_nik.keys())
+    hasil("Total NIK kandidat", len(nik_list))
+
+    # Cek KTA dulu untuk mengetahui mana yang TERDAFTAR dan kabupatennya salah
+    info("Mengecek status KTA dan kabupaten saat ini...")
+    perlu_perbaiki: list[str] = []
+    sudah_benar = 0
+    belum_terdaftar = 0
+    err_cek = 0
+    lock = threading.Lock()
+    selesai_cek = 0
+
+    def _cek_kab(nik: str):
+        s = AslSesi()
+        st, detail, info_kta = asl_cek_kta(nik, s, percobaan=2)
+        kab = ""
+        if st == "TERDAFTAR":
+            try:
+                kode, html_k, _ = s.get(ASL_KTA_URL + "?nomor=" + urllib.parse.quote(nik), timeout=30)
+                ang = asl_props(html_k).get("anggota") or {}
+                kab = teks(ang.get("kabupaten")).strip()
+            except Exception:
+                kab = ""
+        return nik, st, kab, detail
+
+    cek_workers = min(20, max(1, workers * 5))
+    with ThreadPoolExecutor(max_workers=cek_workers) as ex:
+        futs = {ex.submit(_cek_kab, nik): nik for nik in nik_list}
+        for fut in as_completed(futs):
+            nik, st, kab, detail = fut.result()
+            with lock:
+                selesai_cek += 1
+                if st == "TERDAFTAR":
+                    if kab.upper() == "KAB. PONOROGO":
+                        sudah_benar += 1
+                    else:
+                        perlu_perbaiki.append(nik)
+                elif st == "BELUM":
+                    belum_terdaftar += 1
+                else:
+                    err_cek += 1
+                if selesai_cek % 50 == 0 or selesai_cek == len(nik_list):
+                    info(f"Cek KTA {selesai_cek}/{len(nik_list)} | perlu perbaiki={len(perlu_perbaiki)} sudah benar={sudah_benar} belum={belum_terdaftar} err={err_cek}")
+
+    hasil("Perlu diperbaiki", len(perlu_perbaiki))
+    hasil("Sudah benar (KAB. PONOROGO)", sudah_benar)
+    hasil("Belum terdaftar di ASLINMAS", belum_terdaftar)
+    hasil("Error cek KTA", err_cek, salah=bool(err_cek))
+
+    if not perlu_perbaiki:
+        baik("Tidak ada yang perlu diperbaiki.")
+        return 0
+
+    # Perbaiki satu per satu (aman)
+    hasil_rows = []
+    ok_n = gagal_n = 0
+    for i, nik in enumerate(perlu_perbaiki, 1):
+        row = rows_by_nik.get(nik, {})
+        sesi = AslSesi()
+        try:
+            r = asl_perbaiki_profil_kabupaten(sesi, nik, row)
+        except Exception as e:
+            r = {"nik": nik, "status": "GAGAL", "alasan": str(e)}
+        r["nama"] = teks(row.get("nama"))
+        hasil_rows.append(r)
+        if r["status"] == "OK":
+            ok_n += 1
+        elif r["status"] != "SKIP":
+            gagal_n += 1
+        if i % 10 == 0 or i == len(perlu_perbaiki) or r["status"] != "SKIP":
+            info(f"Perbaiki {i}/{len(perlu_perbaiki)} | OK={ok_n} GAGAL={gagal_n} | {nik} {r['status']} {r.get('alasan','')[:80]}")
+
+    # Simpan laporan
+    laporan_dir = HERE / "laporan_status_realtime"
+    laporan_dir.mkdir(parents=True, exist_ok=True)
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    latest_csv = laporan_dir / "perbaikan_kabupaten_aslinmas_latest.csv"
+    stamp_csv = laporan_dir / f"perbaikan_kabupaten_aslinmas_{ts}.csv"
+    kolom = ["nama", "nik", "status", "kab_sebelum", "kab_sesudah", "alasan"]
+    for p in (latest_csv, stamp_csv):
+        with p.open("w", newline="", encoding="utf-8") as f:
+            w = csv.DictWriter(f, fieldnames=kolom)
+            w.writeheader()
+            for r in hasil_rows:
+                w.writerow({k: r.get(k, "") for k in kolom})
+
+    garis("-")
+    hasil("Diperbaiki (OK)", ok_n)
+    hasil("Gagal diperbaiki", gagal_n, salah=bool(gagal_n))
+    hasil("Laporan", str(latest_csv))
+    (HERE / "ringkasan_perbaikan_aslinmas.md").write_text(
+        f"""## Perbaikan Kabupaten ASLINMAS
+
+| Metrik | Nilai |
+|---|---:|
+| Waktu | {datetime.now().strftime('%Y-%m-%d %H:%M:%S')} |
+| Kandidat dicek KTA | {len(nik_list)} |
+| Perlu perbaiki | {len(perlu_perbaiki)} |
+| Sudah benar | {sudah_benar} |
+| Belum terdaftar | {belum_terdaftar} |
+| OK diperbaiki | {ok_n} |
+| Gagal diperbaiki | {gagal_n} |
+
+Laporan: `laporan_status_realtime/perbaikan_kabupaten_aslinmas_latest.csv`
+""",
+        encoding="utf-8",
+    )
+    baik("Perbaikan kabupaten ASLINMAS selesai.")
+    return 0 if gagal_n == 0 else 1
+
+
 def menu_interaktif() -> int:
     judul("SINKRON SEMUA SATLINMAS PONOROGO (MANDIRI)")
     print("""
@@ -4763,8 +5003,8 @@ def buat_parser() -> argparse.ArgumentParser:
         description="All-in-One: Sinkron Google Drive, kompresi < 1 MB, upload SIMLINMAS, dan daftar ASLINMAS."
     )
     parser.add_argument("perintah", nargs="?", default="",
-                        choices=["", "all", "aslinmas", "sinkron", "upload", "kompres", "cek", "cek-status", "cek-simlinmas", "cek-aslinmas", "bersihkan", "perbarui"],
-                        help="all=sinkron+SIMLINMAS+ASLINMAS; aslinmas=daftar ASLINMAS; cek-simlinmas=cek realtime SIMLINMAS; cek-aslinmas=cek realtime ASLINMAS (KTA 1 per 1); cek-status=cek keduanya; perbarui=sync semua; sinkron=tanpa upload; upload=upload SIMLINMAS; kompres=kompres; bersihkan=hapus sampah")
+                        choices=["", "all", "aslinmas", "sinkron", "upload", "kompres", "cek", "cek-status", "cek-simlinmas", "cek-aslinmas", "perbaiki-aslinmas", "bersihkan", "perbaiki", "perbarui"],
+                        help="all=sinkron+SIMLINMAS+ASLINMAS; aslinmas=daftar ASLINMAS; cek-simlinmas/cek-aslinmas=cek realtime; perbaiki-aslinmas=login anggota & perbaiki kabupaten ke KAB. PONOROGO; cek-status=cek keduanya; perbarui=sync semua; sinkron=tanpa upload; upload=upload SIMLINMAS; kompres=kompres; bersihkan=hapus sampah")
     parser.add_argument("--remote", default="", help="nama remote rclone (mis. gdrive)")
     parser.add_argument("--rekap", default="", help="file rekap utama (default: DATA_DIR/Rekap ...)")
     parser.add_argument("--data-dir", default="", help="folder DATA SATLINMAS PONOROGO (default: folder repo)")
@@ -4866,6 +5106,13 @@ def main(argv: list[str] | None = None) -> int:
             return proses_cek_aslinmas_realtime(
                 args.remote, rekap,
                 aslinmas_workers=(args.aslinmas_workers if args.aslinmas_workers != 10 else 1),
+                limit=args.aslinmas_limit,
+                only_nik=only_nik,
+            )
+        if args.perintah in ("perbaiki-aslinmas", "perbaiki"):
+            return proses_perbaiki_aslinmas_kabupaten(
+                args.remote, rekap,
+                workers=(args.aslinmas_workers if args.aslinmas_workers != 10 else 1),
                 limit=args.aslinmas_limit,
                 only_nik=only_nik,
             )
