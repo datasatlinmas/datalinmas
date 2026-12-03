@@ -4217,6 +4217,230 @@ def proses_aslinmas_saja(remote_diminta: str, rekap: Path, workers: int = 10,
     return 0
 
 
+def proses_cek_status_realtime(remote_diminta: str, rekap: Path, *,
+                                aslinmas_workers: int = 1,
+                                limit: int = 0,
+                                only_nik: set[str] | None = None) -> int:
+    """Cek realtime status pendaftaran SIMLINMAS + ASLINMAS (tanpa daftar/upload)."""
+    judul("CEK STATUS REALTIME SIMLINMAS & ASLINMAS")
+    info(f"Waktu mulai : {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+    info(f"Rekap       : {rekap}")
+
+    # 1) Ambil data NIK dari Rekap/sumber lokal (cepat, tanpa unduh lampiran)
+    baris: list[dict] = []
+    if rekap.is_file():
+        try:
+            baris = baca_baris_kecamatan(rekap, "")
+            baik(f"Data dibaca dari Rekap: {len(baris)} baris")
+        except Exception as e:
+            catat(f"Gagal baca Rekap: {e}")
+    if not baris:
+        remote = pilih_remote(remote_diminta)
+        cek_koneksi(remote)
+        data = sinkron(remote, rekap, tanpa_unduh=True, filter_server=False)
+        baris = data.get("baris_semua") or data.get("baris") or []
+    if not baris:
+        gagal("Tidak ada data untuk dicek.")
+        return 1
+
+    rows_by_nik: dict[str, dict] = {}
+    for row in baris:
+        nik = nik_rapi(row.get("nik"))
+        if len(nik) != 16 or nik in rows_by_nik:
+            continue
+        if only_nik and nik not in only_nik:
+            continue
+        rows_by_nik[nik] = row
+    nik_list = list(rows_by_nik.keys())
+    if limit and limit > 0:
+        nik_list = nik_list[:limit]
+        rows_by_nik = {n: rows_by_nik[n] for n in nik_list}
+    hasil("Total NIK unik dicek", len(rows_by_nik))
+
+    # 2) Cek realtime SIMLINMAS
+    langkah("1", "Cek realtime SIMLINMAS")
+    simlinmas_nik: set[str] = set()
+    simlinmas_err = ""
+    try:
+        simlinmas_nik = ambil_nik_simlinmas()
+        baik(f"NIK terdaftar di SIMLINMAS: {len(simlinmas_nik)}")
+    except Exception as e:
+        simlinmas_err = str(e)
+        catat(f"Gagal cek SIMLINMAS: {e}")
+
+    # 3) Cek realtime ASLINMAS via KTA Digital satu per satu
+    langkah("2", "Cek realtime ASLINMAS via KTA Digital (1 per 1)")
+    workers = max(1, min(int(aslinmas_workers or 1), 20))
+    total = len(nik_list)
+    hasil_rows: list[dict] = []
+    selesai = 0
+    lock = threading.Lock()
+
+    def _cek_asl(nik: str) -> dict:
+        row = rows_by_nik.get(nik, {})
+        sesi = AslSesi()
+        status, detail, info = asl_cek_kta(nik, sesi)
+        if status == "ERROR":
+            status2, detail2, info2 = asl_cek_nik_api(nik, sesi)
+            if status2 in ("TERDAFTAR", "BELUM"):
+                status, detail, info = status2, detail2, info2
+        terdaftar_sim = nik in simlinmas_nik
+        return {
+            "nik": nik,
+            "nama": teks(row.get("nama")),
+            "kecamatan": teks(row.get("kecamatan")),
+            "desa": teks(row.get("desa")),
+            "simlinmas": "TERDAFTAR" if terdaftar_sim else "BELUM",
+            "aslinmas": status,
+            "nomor_kta": info.get("nomor_kta", ""),
+            "terdaftar_aslinmas": info.get("terdaftar", ""),
+            "detail_aslinmas": detail,
+            "simlinmas_error": simlinmas_err,
+        }
+
+    if workers == 1:
+        for nik in nik_list:
+            try:
+                r = _cek_asl(nik)
+            except Exception as e:
+                row = rows_by_nik.get(nik, {})
+                r = {"nik": nik, "nama": teks(row.get("nama")),
+                     "kecamatan": teks(row.get("kecamatan")), "desa": teks(row.get("desa")),
+                     "simlinmas": "TERDAFTAR" if nik in simlinmas_nik else "BELUM",
+                     "aslinmas": "ERROR", "nomor_kta": "", "terdaftar_aslinmas": "",
+                     "detail_aslinmas": f"EXC:{type(e).__name__}: {e}",
+                     "simlinmas_error": simlinmas_err}
+            hasil_rows.append(r)
+            selesai += 1
+            if selesai % 25 == 0 or selesai == total:
+                ter = sum(1 for x in hasil_rows if x["aslinmas"] == "TERDAFTAR")
+                blm = sum(1 for x in hasil_rows if x["aslinmas"] == "BELUM")
+                err = sum(1 for x in hasil_rows if x["aslinmas"] == "ERROR")
+                info(f"Progres cek ASLINMAS: {selesai}/{total} | terdaftar={ter} belum={blm} error={err}")
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            futures = {ex.submit(_cek_asl, nik): nik for nik in nik_list}
+            for fut in as_completed(futures):
+                nik = futures[fut]
+                try:
+                    r = fut.result()
+                except Exception as e:
+                    row = rows_by_nik.get(nik, {})
+                    r = {"nik": nik, "nama": teks(row.get("nama")),
+                         "kecamatan": teks(row.get("kecamatan")), "desa": teks(row.get("desa")),
+                         "simlinmas": "TERDAFTAR" if nik in simlinmas_nik else "BELUM",
+                         "aslinmas": "ERROR", "nomor_kta": "", "terdaftar_aslinmas": "",
+                         "detail_aslinmas": f"EXC:{type(e).__name__}: {e}",
+                         "simlinmas_error": simlinmas_err}
+                with lock:
+                    hasil_rows.append(r)
+                    selesai += 1
+                    if selesai % 25 == 0 or selesai == total:
+                        ter = sum(1 for x in hasil_rows if x["aslinmas"] == "TERDAFTAR")
+                        blm = sum(1 for x in hasil_rows if x["aslinmas"] == "BELUM")
+                        err = sum(1 for x in hasil_rows if x["aslinmas"] == "ERROR")
+                        info(f"Progres cek ASLINMAS: {selesai}/{total} | terdaftar={ter} belum={blm} error={err}")
+
+    # 4) Ringkasan & laporan
+    sim_terdaftar = sum(1 for r in hasil_rows if r["simlinmas"] == "TERDAFTAR")
+    sim_belum = sum(1 for r in hasil_rows if r["simlinmas"] == "BELUM")
+    asl_terdaftar = sum(1 for r in hasil_rows if r["aslinmas"] == "TERDAFTAR")
+    asl_belum = sum(1 for r in hasil_rows if r["aslinmas"] == "BELUM")
+    asl_error = sum(1 for r in hasil_rows if r["aslinmas"] == "ERROR")
+
+    out_dir = HERE / "laporan_status_realtime"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    stempel = datetime.now().strftime("%Y%m%d_%H%M%S")
+    json_path = out_dir / f"status_realtime_{stempel}.json"
+    csv_path = out_dir / f"status_realtime_{stempel}.csv"
+    xlsx_path = out_dir / f"status_realtime_{stempel}.xlsx"
+    latest_csv = out_dir / "status_realtime_latest.csv"
+    latest_xlsx = out_dir / "status_realtime_latest.xlsx"
+
+    hasil_rows.sort(key=lambda r: (r["kecamatan"], r["desa"], r["nama"], r["nik"]))
+    ringkas = {
+        "ts": stempel, "total": len(hasil_rows),
+        "simlinmas_terdaftar": sim_terdaftar, "simlinmas_belum": sim_belum,
+        "simlinmas_error": simlinmas_err,
+        "aslinmas_terdaftar": asl_terdaftar, "aslinmas_belum": asl_belum,
+        "aslinmas_error": asl_error,
+        "results": hasil_rows,
+    }
+    json_path.write_text(json.dumps(ringkas, ensure_ascii=False, indent=2), encoding="utf-8")
+    field = ["nik", "nama", "kecamatan", "desa", "simlinmas", "aslinmas",
+             "nomor_kta", "terdaftar_aslinmas", "detail_aslinmas", "simlinmas_error"]
+    for p in (csv_path, latest_csv):
+        with p.open("w", newline="", encoding="utf-8") as f:
+            w = csv.DictWriter(f, fieldnames=field)
+            w.writeheader()
+            w.writerows(hasil_rows)
+
+    try:
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = "Ringkasan"
+        ws.append(["Laporan Status Realtime SIMLINMAS & ASLINMAS", ""])
+        ws.append(["Waktu", stempel])
+        ws.append(["Total NIK dicek", len(hasil_rows)])
+        ws.append(["SIMLINMAS terdaftar", sim_terdaftar])
+        ws.append(["SIMLINMAS belum", sim_belum])
+        ws.append(["ASLINMAS terdaftar (KTA)", asl_terdaftar])
+        ws.append(["ASLINMAS belum", asl_belum])
+        ws.append(["ASLINMAS error cek", asl_error])
+        if simlinmas_err:
+            ws.append(["SIMLINMAS error", simlinmas_err])
+        for c in ws["A"]:
+            c.font = Font(bold=True)
+        ws.column_dimensions["A"].width = 34
+        ws.column_dimensions["B"].width = 30
+
+        ws2 = wb.create_sheet("Detail")
+        ws2.append(field)
+        for c in ws2[1]:
+            c.font = Font(bold=True, color="FFFFFF")
+            c.fill = PatternFill("solid", fgColor="1F4E79")
+        for r in hasil_rows:
+            ws2.append([r.get(k, "") for k in field])
+        for i, k in enumerate(field, 1):
+            ws2.column_dimensions[get_column_letter(i)].width = 18
+        ws2.column_dimensions["B"].width = 30
+        ws2.column_dimensions["I"].width = 45
+        ws2.freeze_panes = "A2"
+        ws2.auto_filter.ref = f"A1:{get_column_letter(len(field))}{ws2.max_row}"
+        wb.save(xlsx_path)
+        wb.save(latest_xlsx)
+    except Exception as e:
+        catat(f"Gagal tulis xlsx status realtime: {e}")
+
+    garis("-")
+    hasil("Total NIK dicek", len(hasil_rows))
+    hasil("SIMLINMAS terdaftar", sim_terdaftar)
+    hasil("SIMLINMAS belum", sim_belum, salah=bool(sim_belum))
+    hasil("ASLINMAS terdaftar (KTA realtime)", asl_terdaftar)
+    hasil("ASLINMAS belum", asl_belum, salah=bool(asl_belum))
+    hasil("ASLINMAS error cek", asl_error, salah=bool(asl_error))
+    hasil("Laporan", str(latest_xlsx))
+    (HERE / "ringkasan_status_realtime.md").write_text(
+        f"""## Cek Status Realtime SIMLINMAS & ASLINMAS
+
+| Metrik | Nilai |
+|---|---:|
+| Waktu | {datetime.now().strftime('%Y-%m-%d %H:%M:%S')} |
+| Total NIK dicek | {len(hasil_rows)} |
+| SIMLINMAS terdaftar | {sim_terdaftar} |
+| SIMLINMAS belum | {sim_belum} |
+| ASLINMAS terdaftar (KTA realtime) | {asl_terdaftar} |
+| ASLINMAS belum | {asl_belum} |
+| ASLINMAS error cek | {asl_error} |
+
+Laporan: `laporan_status_realtime/status_realtime_latest.xlsx`
+""",
+        encoding="utf-8",
+    )
+    baik("Cek status realtime selesai.")
+    return 0
+
+
 def menu_interaktif() -> int:
     judul("SINKRON SEMUA SATLINMAS PONOROGO (MANDIRI)")
     print("""
@@ -4268,8 +4492,8 @@ def buat_parser() -> argparse.ArgumentParser:
         description="All-in-One: Sinkron Google Drive, kompresi < 1 MB, upload SIMLINMAS, dan daftar ASLINMAS."
     )
     parser.add_argument("perintah", nargs="?", default="",
-                        choices=["", "all", "aslinmas", "sinkron", "upload", "kompres", "cek", "bersihkan", "perbarui"],
-                        help="all=sinkron+SIMLINMAS+ASLINMAS; aslinmas=ASLINMAS saja; perbarui=sync semua (update+insert); sinkron=tanpa upload; upload=upload SIMLINMAS saja; kompres=format & kompres saja; bersihkan=hapus file sampah")
+                        choices=["", "all", "aslinmas", "sinkron", "upload", "kompres", "cek", "cek-status", "bersihkan", "perbarui"],
+                        help="all=sinkron+SIMLINMAS+ASLINMAS; aslinmas=ASLINMAS saja; cek-status=cek realtime status SIMLINMAS+ASLINMAS (tanpa daftar); perbarui=sync semua; sinkron=tanpa upload; upload=upload SIMLINMAS saja; kompres=kompres saja; bersihkan=hapus sampah")
     parser.add_argument("--remote", default="", help="nama remote rclone (mis. gdrive)")
     parser.add_argument("--rekap", default="", help="file rekap utama (default: DATA_DIR/Rekap ...)")
     parser.add_argument("--data-dir", default="", help="folder DATA SATLINMAS PONOROGO (default: folder repo)")
@@ -4290,6 +4514,8 @@ def main(argv: list[str] | None = None) -> int:
     args = buat_parser().parse_args(argv)
     if args.perintah in {"all", "perbarui", "upload", "cek"} and not RELAY_TOKEN:
         raise RuntimeError("SIMLINMAS_RELAY_TOKEN wajib diatur lewat environment/.env lokal atau GitHub Secret.")
+    if args.perintah == "cek-status" and not RELAY_TOKEN:
+        catat("SIMLINMAS_RELAY_TOKEN tidak diset; cek SIMLINMAS akan dicoba mode direct bila tersedia.")
 
     global DATA_DIR, REKAP_BAWAAN
     if args.data_dir:
@@ -4353,6 +4579,13 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 catat("Cek SIMLINMAS dilewati: relay tidak aktif dan modul direct tidak tersedia.")
             return 0
+        if args.perintah == "cek-status":
+            return proses_cek_status_realtime(
+                args.remote, rekap,
+                aslinmas_workers=(args.aslinmas_workers if args.aslinmas_workers != 10 else 1),
+                limit=args.aslinmas_limit,
+                only_nik=only_nik,
+            )
         if args.perintah == "bersihkan":
             bersihkan_sampah(kering=False)
             return 0

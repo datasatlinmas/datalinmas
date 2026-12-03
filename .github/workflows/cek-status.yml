@@ -1,0 +1,93 @@
+name: Cek Status Realtime
+
+on:
+  workflow_dispatch:
+    inputs:
+      aslinmas_workers:
+        description: 'Worker cek KTA ASLINMAS (1 = satu per satu)'
+        required: false
+        default: '1'
+      limit:
+        description: 'Batas NIK yang dicek (0 = semua)'
+        required: false
+        default: '0'
+      only_nik:
+        description: 'NIK tertentu, pisah koma (opsional)'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cek-status-satlinmas
+  cancel-in-progress: false
+
+jobs:
+  cek-status:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install system deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y rclone
+
+      - name: Install Python deps
+        run: |
+          python -m pip install --upgrade pip
+          pip install pillow openpyxl curl_cffi
+
+      - name: Restore rclone config
+        env:
+          RCLONE_CONFIG: ${{ secrets.RCLONE_CONFIG }}
+        run: |
+          if [ -z "$RCLONE_CONFIG" ]; then
+            echo "RCLONE_CONFIG secret belum diisi"; exit 1
+          fi
+          mkdir -p ~/.config/rclone
+          printf '%s' "$RCLONE_CONFIG" > ~/.config/rclone/rclone.conf
+          chmod 600 ~/.config/rclone/rclone.conf
+
+      - name: Cek status realtime SIMLINMAS & ASLINMAS
+        env:
+          PYTHONUNBUFFERED: "1"
+          SIMLINMAS_EMAIL: ${{ secrets.SIMLINMAS_EMAIL }}
+          SIMLINMAS_PASSWORD: ${{ secrets.SIMLINMAS_PASSWORD }}
+          SIMLINMAS_PASSWORD_ANGGOTA: ${{ secrets.SIMLINMAS_PASSWORD_ANGGOTA }}
+          SIMLINMAS_RELAY_URL: ${{ secrets.SIMLINMAS_RELAY_URL }}
+          SIMLINMAS_RELAY_TOKEN: ${{ secrets.SIMLINMAS_RELAY_TOKEN }}
+        working-directory: bulklinmas
+        run: |
+          python3 -u sinkron_semua.py cek-status \
+            --aslinmas-workers "${{ inputs.aslinmas_workers }}" \
+            --aslinmas-limit "${{ inputs.limit }}" \
+            --aslinmas-only-nik "${{ inputs.only_nik }}"
+
+      - name: Tulis ringkasan ke GitHub Step Summary
+        if: always()
+        run: |
+          if [ -f bulklinmas/ringkasan_status_realtime.md ]; then
+            cat bulklinmas/ringkasan_status_realtime.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload laporan status realtime
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: status-realtime-${{ github.run_id }}
+          path: |
+            bulklinmas/laporan_status_realtime/status_realtime_latest.xlsx
+            bulklinmas/laporan_status_realtime/status_realtime_latest.csv
+            bulklinmas/laporan_status_realtime/*.json
+          if-no-files-found: ignore
+          retention-days: 30
