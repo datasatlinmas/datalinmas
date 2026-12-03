@@ -4721,7 +4721,7 @@ def asl_login_anggota(sesi: AslSesi, nik: str, password: str) -> tuple[bool, str
     token = sesi.xsrf() or sesi.segarkan()
     body = json.dumps({"identifier": nik, "password": password, "remember": False}).encode("utf-8")
     kode, teks_resp = 0, ""
-    for attempt in range(6):
+    for attempt in range(10):
         try:
             kode, teks_resp, _ = sesi.post(
                 "https://aslinmas.id/anggota/login",
@@ -4736,17 +4736,19 @@ def asl_login_anggota(sesi: AslSesi, nik: str, password: str) -> tuple[bool, str
                 timeout=45,
             )
             if kode == 429:
-                time.sleep(min(60, 15 * (attempt + 1)))
+                tunggu = min(120, 30 * (attempt + 1))
+                time.sleep(tunggu)
                 token = sesi.xsrf() or sesi.segarkan()
                 continue
             if kode in (419, 403):
                 token = sesi.xsrf() or sesi.segarkan()
+                time.sleep(2)
                 continue
             break
         except Exception as e:
-            if attempt == 5:
+            if attempt == 9:
                 return False, f"login error: {e}"
-            time.sleep(3 * (attempt + 1))
+            time.sleep(5 * (attempt + 1))
     # Verifikasi login: halaman edit harus mengembalikan props anggota
     try:
         kode2, html2, _ = sesi.get("https://aslinmas.id/anggota/portal/edit", timeout=45)
@@ -4924,7 +4926,10 @@ def proses_perbaiki_aslinmas_kabupaten(remote_diminta: str, rekap: Path, *,
             gagal_n += 1
         if i % 10 == 0 or i == len(perlu_perbaiki) or r["status"] != "SKIP":
             info(f"Perbaiki {i}/{len(perlu_perbaiki)} | OK={ok_n} GAGAL={gagal_n} | {nik} {r['status']} {r.get('alasan','')[:80]}")
-        time.sleep(1.0)
+        if "429" in str(r.get("alasan", "")):
+            time.sleep(30)
+        else:
+            time.sleep(2.0)
 
     # Simpan laporan
     laporan_dir = HERE / "laporan_status_realtime"
