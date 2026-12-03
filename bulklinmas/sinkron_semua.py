@@ -1771,7 +1771,7 @@ def sinkron(remote: str, rekap: Path, batas: int = 0, tanpa_unduh: bool = False,
             nama_kec = kec["kecamatan"]
             tujuan_ss = siapkan_folder_kec(nama_kec) / f"Data Satlinmas - Kecamatan {aman_nama(nama_kec)}.xlsx"
             try:
-                if tanpa_unduh:
+                if tanpa_unduh and not lengkap:
                     if not tujuan_ss.is_file():
                         raise RuntimeError("file lokal tidak ada")
                     path_ss = tujuan_ss
@@ -4226,35 +4226,13 @@ def proses_cek_status_realtime(remote_diminta: str, rekap: Path, *,
     info(f"Waktu mulai : {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
     info(f"Rekap       : {rekap}")
 
-    # 1) Ambil data NIK dari Rekap/sumber lokal (cepat, tanpa unduh lampiran)
-    baris: list[dict] = []
-    if rekap.is_file():
-        try:
-            baris = baca_baris_kecamatan(rekap, "")
-            baik(f"Data dibaca dari Rekap: {len(baris)} baris")
-        except Exception as e:
-            catat(f"Gagal baca Rekap: {e}")
-    if not baris:
-        remote = pilih_remote(remote_diminta)
-        cek_koneksi(remote)
-        data = sinkron(remote, rekap, tanpa_unduh=True, filter_server=False)
-        baris = data.get("baris_semua") or data.get("baris") or []
-    if not baris:
+    # 1) Ambil data NIK (tanpa unduh lampiran)
+    rows_list = _load_rows_cek(rekap, remote_diminta, limit=limit, only_nik=only_nik)
+    if not rows_list:
         gagal("Tidak ada data untuk dicek.")
         return 1
-
-    rows_by_nik: dict[str, dict] = {}
-    for row in baris:
-        nik = nik_rapi(row.get("nik"))
-        if len(nik) != 16 or nik in rows_by_nik:
-            continue
-        if only_nik and nik not in only_nik:
-            continue
-        rows_by_nik[nik] = row
+    rows_by_nik = {nik_rapi(r.get("nik")): r for r in rows_list}
     nik_list = list(rows_by_nik.keys())
-    if limit and limit > 0:
-        nik_list = nik_list[:limit]
-        rows_by_nik = {n: rows_by_nik[n] for n in nik_list}
     hasil("Total NIK unik dicek", len(rows_by_nik))
 
     # 2) Cek realtime SIMLINMAS
@@ -4442,26 +4420,49 @@ Laporan: `laporan_status_realtime/status_realtime_latest.xlsx`
 
 
 def _load_rows_cek(rekap: Path, remote_diminta: str, *, limit: int = 0, only_nik: set[str] | None = None) -> list[dict]:
+    """Muat data NIK untuk cek status (tanpa unduh lampiran)."""
     baris: list[dict] = []
-    # Prioritaskan data lengkap dari Google Drive (rclone) bila tersedia,
-    # karena Rekap di repo bisa hanya subset. Fallback ke Rekap lokal.
+    remote = ""
     try:
         remote = pilih_remote(remote_diminta)
         cek_koneksi(remote)
-        data = sinkron(remote, rekap, tanpa_unduh=True, filter_server=False, lengkap=True)
-        baris = data.get("baris_semua") or data.get("baris") or []
-        if baris:
-            baik(f"Data lengkap dari Drive: {len(baris)} baris")
     except Exception as e:
-        catat(f"Gagal ambil data lengkap dari Drive: {e}")
-    if not baris and rekap.is_file():
+        catat(f"Remote Drive tidak tersedia: {e}")
+        remote = ""
+
+    # 1) Coba baca Rekap "Data Semua Kecamatan" dulu (cepat)
+    if rekap.is_file():
         try:
             baris = baca_baris_kecamatan(rekap, "")
-            catat(f"Fallback data dari Rekap: {len(baris)} baris")
+            if baris:
+                info(f"Data Rekap terbaca: {len(baris)} baris")
         except Exception as e:
             catat(f"Gagal baca Rekap: {e}")
+
+    # 2) Lengkapi dari spreadsheet per-kecamatan via rclone (tanpa lampiran)
+    if remote:
+        try:
+            daftar_kec = baca_semua_kecamatan(rekap)
+        except Exception:
+            daftar_kec = []
+        if daftar_kec:
+            info(f"Melengkapi data dari {len(daftar_kec)} spreadsheet kecamatan (tanpa unduh lampiran)...")
+            for i, kec in enumerate(daftar_kec, 1):
+                nama_kec = kec["kecamatan"]
+                tujuan_ss = siapkan_folder_kec(nama_kec) / f"Data Satlinmas - Kecamatan {aman_nama(nama_kec)}.xlsx"
+                try:
+                    path_ss, _ = unduh_spreadsheet(remote, kec["ssid"], tujuan_ss)
+                    baris.extend(baca_baris_kecamatan(path_ss, nama_kec))
+                    print(f"  [{i:>2}/{len(daftar_kec)}] {nama_kec:<14} OK")
+                except Exception as e:
+                    print(f"  [{i:>2}/{len(daftar_kec)}] {nama_kec:<14} GAGAL: {str(e)[:60]}")
+    elif not baris:
+        raise RuntimeError("Data tidak tersedia: Rekap kosong dan remote Drive tidak bisa diakses.")
+
+    # 3) Validasi & unik NIK
+    baris_unik, _ = rapikan_baris(baris)
     rows_by_nik: dict[str, dict] = {}
-    for row in baris:
+    for row in baris_unik:
         nik = nik_rapi(row.get("nik"))
         if len(nik) != 16 or nik in rows_by_nik:
             continue
@@ -4471,6 +4472,7 @@ def _load_rows_cek(rekap: Path, remote_diminta: str, *, limit: int = 0, only_nik
     nik_list = list(rows_by_nik.keys())
     if limit and limit > 0:
         nik_list = nik_list[:limit]
+    baik(f"Total NIK valid unik untuk dicek: {len(nik_list)}")
     return [rows_by_nik[n] for n in nik_list]
 
 
