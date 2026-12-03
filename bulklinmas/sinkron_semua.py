@@ -4924,6 +4924,7 @@ def proses_perbaiki_aslinmas_kabupaten(remote_diminta: str, rekap: Path, *,
             gagal_n += 1
         if i % 10 == 0 or i == len(perlu_perbaiki) or r["status"] != "SKIP":
             info(f"Perbaiki {i}/{len(perlu_perbaiki)} | OK={ok_n} GAGAL={gagal_n} | {nik} {r['status']} {r.get('alasan','')[:80]}")
+        time.sleep(1.0)
 
     # Simpan laporan
     laporan_dir = HERE / "laporan_status_realtime"
