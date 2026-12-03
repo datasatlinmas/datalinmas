@@ -31,20 +31,27 @@ import argparse
 import csv
 import glob
 import gzip
+import html
+import http.cookiejar
+import io
 import json
 import os
 import platform
+import random
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import date, datetime
+import uuid
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from PIL import Image
 
@@ -104,6 +111,8 @@ K_TGL = "Tanggal Lahir"
 K_JK = "Jenis Kelamin"
 K_HP = "No. WhatsApp"
 K_EMAIL = "Email"
+K_AGAMA = "Agama"
+K_PEKERJAAN = "Pekerjaan"
 K_KK = "Jumlah Anggota Keluarga"
 K_PEND = "Pendidikan"
 K_WAKTU = "Waktu Kirim"
@@ -1056,6 +1065,7 @@ def relatif(path: Path, dasar: Path) -> str:
 STATE_PATH_LAMA = HERE / ".sinkron_drive_state.json"
 
 def muat_state() -> dict:
+    state = {"versi": 1, "files": {}, "spreadsheet": {}, "nik": [], "terakhir": ""}
     for kandidat in (STATE_PATH, STATE_PATH_LAMA):
         if kandidat.is_file():
             try:
@@ -1064,10 +1074,22 @@ def muat_state() -> dict:
                     data.setdefault("files", {})
                     data.setdefault("spreadsheet", {})
                     data.setdefault("nik", [])
-                    return data
+                    state = data
+                    break
             except (OSError, json.JSONDecodeError):
                 continue
-    return {"versi": 1, "files": {}, "spreadsheet": {}, "nik": [], "terakhir": ""}
+    # Gabungkan peta berkas dari pipeline download_drive.py (bila ada). Ini
+    # membuat berkas yang sudah diunduh tetap terpakai tanpa unduh ulang.
+    state_dl = HERE / ".download_drive_state.json"
+    if state_dl.is_file():
+        try:
+            data_dl = json.loads(state_dl.read_text(encoding="utf-8"))
+            for fid, rel in (data_dl.get("files") or {}).items():
+                if fid and rel:
+                    state["files"].setdefault(str(fid), str(rel))
+        except (OSError, json.JSONDecodeError):
+            pass
+    return state
 
 def simpan_state(state: dict) -> None:
     state["versi"] = 1
@@ -1270,6 +1292,8 @@ def baca_baris_kecamatan(path: Path, kecamatan: str = "") -> list[dict]:
                 "jk": teks(ambil(r, K_JK)),
                 "hp": hp_rapi(ambil(r, K_HP)),
                 "email": teks(ambil(r, K_EMAIL)),
+                "agama": teks(ambil(r, K_AGAMA)),
+                "pekerjaan": teks(ambil(r, K_PEKERJAAN)),
                 "jumlah_keluarga": angka_atau_kosong(ambil(r, K_KK)),
                 "pendidikan": teks(ambil(r, K_PEND)),
                 "waktu": ambil(r, K_WAKTU),
@@ -1678,7 +1702,7 @@ def standarkan_dan_kompres_semua_berkas():
 
 
 # ============================================================== 7. SINKRON DRIVE
-def sinkron(remote: str, rekap: Path, batas: int = 0, tanpa_unduh: bool = False, nik_sudah_server: set[str] | None = None, filter_server: bool = True) -> dict:
+def sinkron(remote: str, rekap: Path, batas: int = 0, tanpa_unduh: bool = False, nik_sudah_server: set[str] | None = None, filter_server: bool = True, unduh_semua: bool = False, nik_skip_unduh: set[str] | None = None, label_filter: str = "SIMLINMAS", lengkap: bool = False) -> dict:
     state = muat_state()
     punya_state = bool(state.get("terakhir"))
     nik_referensi = set(state.get("nik") or []) if punya_state else set()
@@ -1739,8 +1763,9 @@ def sinkron(remote: str, rekap: Path, batas: int = 0, tanpa_unduh: bool = False,
             catat(f"Gagal baca sheet 'Data Semua Kecamatan': {e}. Fallback ke download per kecamatan.")
             semua_baris = []
 
-    if not pakai_rekap:
-        langkah("1b", "Fallback: ambil spreadsheet kecamatan dari Google Drive")
+    if not pakai_rekap or lengkap:
+        langkah("1b", "Lengkapi data dari spreadsheet 21 kecamatan (Google Drive)" if pakai_rekap
+               else "Fallback: ambil spreadsheet kecamatan dari Google Drive")
         total_kec = max(len(daftar_kec), 1)
         for urutan, kec in enumerate(daftar_kec, 1):
             nama_kec = kec["kecamatan"]
@@ -1797,6 +1822,9 @@ def sinkron(remote: str, rekap: Path, batas: int = 0, tanpa_unduh: bool = False,
     # Langkah 2: Saring NIK
     langkah("2", "Validasi NIK & Saring NIK Ganda")
     baris_unik, laporan_awal = rapikan_baris(semua_baris)
+    # Simpan salinan semua NIK valid sebelum difilter untuk SIMLINMAS.
+    # ASLINMAS membutuhkan seluruh data, bukan hanya yang belum ada di SIMLINMAS.
+    baris_semua = list(baris_unik)
     jumlah_invalid = sum(1 for b in laporan_awal if b["status"] == "NIK TIDAK VALID")
     jumlah_ganda = sum(1 for b in laporan_awal if b["status"] == "NIK GANDA")
     hasil("NIK valid & unik", len(baris_unik))
@@ -1812,29 +1840,39 @@ def sinkron(remote: str, rekap: Path, batas: int = 0, tanpa_unduh: bool = False,
     # Langkah 2b: Bandingkan dengan NIK yang sudah ada di SIMLINMAS
     nik_server_set: set[str] = set(nik_sudah_server or [])
     if nik_sudah_server is None and not tanpa_unduh and (relay_enabled() or (BulkSesi is not None and BulkSimLinmas is not None)):
-        langkah("2b", "Cek NIK yang sudah terdaftar di SIMLINMAS (skip download untuk yang sudah ada)")
+        langkah("2b", f"Cek NIK yang sudah terdaftar di {label_filter} (skip download untuk yang sudah ada)")
         try:
             nik_server_set = ambil_nik_simlinmas()
         except Exception as e:
             catat(f"Gagal cek NIK server: {e}. Lanjut tanpa filter server.")
             nik_server_set = set()
     elif nik_server_set:
-        langkah("2b", "Bandingkan data Drive dengan NIK SIMLINMAS")
-        baik(f"Gunakan data NIK SIMLINMAS yang sudah diambil: {len(nik_server_set)} NIK")
+        langkah("2b", f"Bandingkan data Drive dengan NIK {label_filter}")
+        baik(f"Gunakan data NIK {label_filter} yang sudah diambil: {len(nik_server_set)} NIK")
 
     if nik_server_set and filter_server:
         sebelum = len(baris_unik)
         baris_unik = [b for b in baris_unik if b["nik"] not in nik_server_set]
-        hasil("Sudah ada di SIMLINMAS (diskip)", sebelum - len(baris_unik))
-        hasil("Belum ada di SIMLINMAS (diproses)", len(baris_unik))
+        hasil(f"Sudah ada di {label_filter} (diskip)", sebelum - len(baris_unik))
+        hasil(f"Belum ada di {label_filter} (diproses)", len(baris_unik))
     elif nik_server_set and not filter_server:
-        hasil("Sudah ada di SIMLINMAS (akan diupdate)", sum(1 for b in baris_unik if b["nik"] in nik_server_set))
-        hasil("Belum ada di SIMLINMAS (akan diinsert)", sum(1 for b in baris_unik if b["nik"] not in nik_server_set))
+        hasil(f"Sudah ada di {label_filter} (akan diupdate)", sum(1 for b in baris_unik if b["nik"] in nik_server_set))
+        hasil(f"Belum ada di {label_filter} (akan diinsert)", sum(1 for b in baris_unik if b["nik"] not in nik_server_set))
 
     # Langkah 3: Unduh Lampiran Baru
     langkah("3", "Pemeriksaan & Pengunduhan Lampiran Baru")
     laporan: list[dict] = list(laporan_awal)
-    total = len(baris_unik)
+    if unduh_semua:
+        # Unduh untuk: (a) NIK yang masih perlu dikirim ke SIMLINMAS, dan
+        # (b) NIK yang belum TERDAFTAR di ASLINMAS. NIK yang sudah terdaftar di
+        # kedua tujuan tidak perlu diunduh ulang (hemat waktu & bandwidth).
+        nik_simlinmas = {b["nik"] for b in baris_unik}
+        nik_lewati = nik_skip_unduh or set()
+        target_unduh = [b for b in baris_semua
+                        if b["nik"] in nik_simlinmas or b["nik"] not in nik_lewati]
+    else:
+        target_unduh = list(baris_unik)
+    total = len(target_unduh)
     baru = sudah = belum_ada = 0
     gagal_unduh: dict[str, dict] = {}  # fid -> item
     gagal_count: dict[str, int] = {}
@@ -1878,9 +1916,10 @@ def sinkron(remote: str, rekap: Path, batas: int = 0, tanpa_unduh: bool = False,
             gagal_unduh[fid] = {"baris": baris, "jenis": j, "fid": fid, "err": str(galat)}
             return False
 
-    for urutan, baris in enumerate(baris_unik, 1):
+    for urutan, baris in enumerate(target_unduh, 1):
         # Mode sync: NIK yang sudah ada di SIMLINMAS hanya diupdate datanya, skip lampiran
-        if not filter_server and nik_server_set and baris.get("nik") in nik_server_set:
+        if (not unduh_semua and not filter_server and nik_server_set
+                and baris.get("nik") in nik_server_set):
             sudah += len(JENIS)
             if urutan % 25 == 0 or urutan == total:
                 pct = urutan * 100 / max(total, 1)
@@ -1927,7 +1966,8 @@ def sinkron(remote: str, rekap: Path, batas: int = 0, tanpa_unduh: bool = False,
     stat_berkas = standarkan_dan_kompres_semua_berkas() or {}
 
     return {
-        "baris": baris_unik, "laporan": laporan, "state": state,
+        "baris": baris_unik, "baris_semua": baris_semua,
+        "laporan": laporan, "state": state,
         "nik_referensi": nik_referensi,
         "difilter_server": bool(nik_server_set),
         "stat_berkas": stat_berkas,
@@ -2286,6 +2326,1306 @@ def upload_data_ke_simlinmas(excel_path: Path, mode: str = "insert") -> tuple[in
     garis()
     return berhasil, gagal_kirim
 
+# ============================================================ 9b. ASLINMAS
+# Pendaftaran otomatis ke ASLINMAS (aslinmas.id) dari data Drive yang sama.
+# Cek status memakai KTA Digital: https://aslinmas.id/kta?nomor=<NIK>
+#   - KTA ditemukan  -> sudah terdaftar, dilewati.
+#   - KTA notFound   -> langsung didaftarkan (foto profil + e-KTP + SK).
+# State disimpan di .sinkron_aslinmas_state.json sehingga run berikutnya HANYA
+# memproses NIK/data baru. Data yang sudah TERDAFTAR tidak dicek ulang.
+
+ASL_BASE_URL = "https://aslinmas.id"
+ASL_DAFTAR_URL = f"{ASL_BASE_URL}/anggota/daftar"
+ASL_KTA_URL = f"{ASL_BASE_URL}/kta"
+ASL_CEK_NIK_URL = f"{ASL_BASE_URL}/anggota/cek-nik"
+ASL_STATE_PATH = HERE / ".sinkron_aslinmas_state.json"
+ASL_LAPORAN_DIR = HERE / "laporan_aslinmas"
+ASL_USER_AGENT = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+                  "(KHTML, like Gecko) Chrome/154.0.0.0 Safari/537.36")
+
+ASL_DEFAULTS = {
+    "agama": "Islam",
+    "provinsi": "Jawa Timur",
+    "kabupaten": "KABUPATEN PONOROGO",
+    "tingkat_kepengurusan": "Anggota ASLINMAS",
+    "kategori_status": "SATLINMAS",
+    "insentif_status": "Tidak Mendapat Insentif",
+    "insentif_nominal": "",
+    "keahlian": "Lainnya",
+    "bpjs_ketenagakerjaan": "Tidak Ada",
+    "pendidikan_terakhir": "SMA/SMK/MI",
+    "profesi_sebelumnya": "Lainnya",
+}
+
+ASL_OPSI = {
+    "agama": ["Islam", "Kristen", "Katolik", "Hindu", "Buddha", "Konghucu"],
+    "pendidikan": ["SD/MI", "SMP/MTS", "SMA/SMK/MI", "S1", "S2", "S3"],
+    "profesi": ["Pensiunan PNS", "Pensiunan TNI", "Pensiunan Polisi",
+                "Pensiunan Jaksa", "Wiraswasta", "Guru", "Petani", "Nelayan",
+                "Pedagang", "ASN Aktif", "Pegawai Swasta", "Ibu Rumah Tangga",
+                "Lainnya"],
+    "keahlian": ["Pilah Sampah", "Tanggap Bencana", "Pemadam Kebakaran",
+                 "Pekerja Sosial / Kemanusiaan",
+                 "Penanganan Medis / Kesehatan", "Keagamaan / Dakwah",
+                 "Pendidikan / Akademik",
+                 "Pertanian / Perkebunan / Peternakan", "Pegiat Seni / Budaya",
+                 "Olahragawan", "Pedagang", "Lainnya"],
+    "bpjs": ["Ada", "Tidak Ada"],
+    "insentifStatus": ["Mendapat Insentif", "Tidak Mendapat Insentif"],
+    "tingkat": ["Anggota ASLINMAS", "PENGURUS DPD", "PENGURUS DPC",
+                "PENGURUS DPK"],
+    "kategori": ["SATLINMAS", "SATGASLINMAS", "PEJABAT PUSAT / DAERAH",
+                 "AKTIVIS", "SIMPATISAN"],
+}
+
+ASL_LOCK = threading.Lock()
+ASL_PREP_CACHE: dict[tuple[str, str], Path | None] = {}
+ASL_UPLOAD_CACHE = Path(tempfile.gettempdir()) / "aslinmas_upload_cache"
+try:
+    ASL_UPLOAD_CACHE.mkdir(parents=True, exist_ok=True)
+except OSError:
+    pass
+
+
+def asl_log(pesan: str) -> None:
+    """Cetak progres ASLINMAS dengan aman dari banyak worker."""
+    with ASL_LOCK:
+        catat_log(f"[ASLINMAS] {pesan}")
+        try:
+            print(f"  {cyan('[ASLINMAS]')} {pesan}", flush=True)
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------- state ASLINMAS
+def asl_muat_state() -> dict:
+    if ASL_STATE_PATH.is_file():
+        try:
+            data = json.loads(ASL_STATE_PATH.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                data.setdefault("versi", 1)
+                data.setdefault("nik", {})
+                data.setdefault("terakhir", "")
+                return data
+        except (OSError, json.JSONDecodeError):
+            pass
+    return {"versi": 1, "terakhir": "", "nik": {}}
+
+
+def asl_simpan_state(state: dict) -> None:
+    state["versi"] = 1
+    state["terakhir"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    sementara = ASL_STATE_PATH.with_suffix(".tmp")
+    sementara.write_text(json.dumps(state, ensure_ascii=True, indent=1),
+                         encoding="utf-8", errors="replace")
+    os.replace(sementara, ASL_STATE_PATH)
+
+
+def asl_muat_seed(state: dict) -> int:
+    """Isi state dari hasil cek KTA yang sudah ada (opsional, mempercepat run pertama).
+
+    File ini hanya dipakai bila tersedia. Kalau tidak ada, semua NIK tetap dicek
+    langsung ke KTA Digital seperti biasa.
+    """
+    kandidat = [
+        HERE / "hasil_cek_kta_aslinmas.json",
+        HERE.parent.parent / "hasil_cek_kta_aslinmas.json",
+        Path("/tmp/opencode/hasil_cek_kta_aslinmas.json"),
+    ]
+    ditambah = 0
+    sekarang = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    for path in kandidat:
+        if not path.is_file():
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8-sig"))
+        except Exception:
+            continue
+        detail = data.get("detail") if isinstance(data, dict) else None
+        if not isinstance(detail, list):
+            continue
+        for item in detail:
+            if not isinstance(item, dict):
+                continue
+            nik = nik_rapi(item.get("nik"))
+            if len(nik) != 16:
+                continue
+            if str(item.get("status") or "").strip().lower() != "terdaftar":
+                continue
+            lama = state["nik"].get(nik) or {}
+            if lama.get("status") == "TERDAFTAR":
+                continue
+            state["nik"][nik] = {
+                "status": "TERDAFTAR",
+                "nama": str(item.get("nama") or item.get("nama_aslinmas") or ""),
+                "kecamatan": str(item.get("kecamatan") or ""),
+                "desa": str(item.get("desa") or ""),
+                "nomor_kta": str(item.get("nomor_kta") or ""),
+                "terdaftar": str(item.get("terdaftar_sejak") or ""),
+                "alasan": "seed hasil cek KTA Digital",
+                "percobaan": 0,
+                "diperbarui": sekarang,
+            }
+            ditambah += 1
+        if ditambah:
+            break
+
+    # Seed tambahan dari laporan ASLINMAS yang pernah dibuat.
+    if ASL_LAPORAN_DIR.is_dir():
+        for path in sorted(ASL_LAPORAN_DIR.glob("aslinmas_*.json"), reverse=True)[:3]:
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                hasil = data.get("results") or []
+            except Exception:
+                continue
+            for item in hasil:
+                if not isinstance(item, dict):
+                    continue
+                nik = nik_rapi(item.get("nik"))
+                if len(nik) != 16:
+                    continue
+                if str(item.get("status") or "").upper() != "TERDAFTAR":
+                    continue
+                lama = state["nik"].get(nik) or {}
+                if lama.get("status") == "TERDAFTAR":
+                    continue
+                state["nik"][nik] = {
+                    "status": "TERDAFTAR",
+                    "nama": str(item.get("nama") or ""),
+                    "kecamatan": str(item.get("kecamatan") or ""),
+                    "desa": str(item.get("desa") or ""),
+                    "nomor_kta": str(item.get("nomor_kta") or ""),
+                    "terdaftar": str(item.get("terdaftar") or ""),
+                    "alasan": "seed laporan ASLINMAS sebelumnya",
+                    "percobaan": 0,
+                    "diperbarui": sekarang,
+                }
+                ditambah += 1
+    return ditambah
+
+
+# ------------------------------------------------------------ util normalisasi
+def asl_norm_key(nilai: str) -> str:
+    return re.sub(r"[^A-Z0-9]+", " ", str(nilai or "").upper()).strip()
+
+
+def asl_map_opsi(nilai, pilihan: list[str], bawaan: str,
+                 alias: dict | None = None) -> str:
+    mentah = str(nilai or "").strip()
+    if not mentah:
+        return bawaan
+    kunci = asl_norm_key(mentah)
+    for opsi in pilihan:
+        if asl_norm_key(opsi) == kunci:
+            return opsi
+    for dari, tujuan in (alias or {}).items():
+        if asl_norm_key(dari) == kunci:
+            for opsi in pilihan:
+                if asl_norm_key(opsi) == asl_norm_key(tujuan):
+                    return opsi
+            return tujuan
+    for opsi in pilihan:
+        k = asl_norm_key(opsi)
+        if kunci in k or k in kunci:
+            return opsi
+    return bawaan
+
+
+def asl_normalize_agama(nilai) -> str:
+    return asl_map_opsi(nilai, ASL_OPSI["agama"], ASL_DEFAULTS["agama"], {
+        "ISLAM": "Islam", "KRISTEN": "Kristen", "KATOLIK": "Katolik",
+        "HINDU": "Hindu", "BUDHA": "Buddha", "BUDDHA": "Buddha",
+        "KONGHUCU": "Konghucu", "-": "Islam",
+    })
+
+
+def asl_normalize_pendidikan(nilai) -> str:
+    return asl_map_opsi(nilai, ASL_OPSI["pendidikan"],
+                        ASL_DEFAULTS["pendidikan_terakhir"], {
+        "SMA": "SMA/SMK/MI", "SMK": "SMA/SMK/MI", "MA": "SMA/SMK/MI",
+        "SLTA": "SMA/SMK/MI", "SMU": "SMA/SMK/MI",
+        "SMP": "SMP/MTS", "MTS": "SMP/MTS", "SLTP": "SMP/MTS",
+        "SD": "SD/MI", "MI": "SD/MI",
+        "D1": "SMA/SMK/MI", "D2": "SMA/SMK/MI", "D3": "SMA/SMK/MI",
+        "D4": "S1", "SARJANA": "S1", "S-1": "S1", "S 1": "S1",
+        "S-2": "S2", "S 2": "S2", "S-3": "S3", "S 3": "S3",
+    })
+
+
+def asl_normalize_profesi(nilai) -> tuple[str, str]:
+    mentah = str(nilai or "").strip()
+    dipetakan = asl_map_opsi(mentah, ASL_OPSI["profesi"],
+                             ASL_DEFAULTS["profesi_sebelumnya"], {
+        "PNS": "ASN Aktif", "ASN": "ASN Aktif", "TNI": "Pensiunan TNI",
+        "POLRI": "Pensiunan Polisi", "POLISI": "Pensiunan Polisi",
+        "SWASTA": "Pegawai Swasta", "KARYAWAN SWASTA": "Pegawai Swasta",
+        "WIRAUSAHA": "Wiraswasta", "DAGANG": "Pedagang", "TANI": "Petani",
+        "IRT": "Ibu Rumah Tangga", "RUMAH TANGGA": "Ibu Rumah Tangga",
+        "-": "Lainnya", "TIDAK ADA": "Lainnya",
+    })
+    lainnya = ""
+    if (dipetakan == "Lainnya" and mentah
+            and asl_norm_key(mentah) != "LAINNYA" and mentah != "-"):
+        lainnya = mentah
+    return dipetakan, lainnya
+
+
+def asl_normalize_keahlian(nilai) -> str:
+    return asl_map_opsi(nilai, ASL_OPSI["keahlian"],
+                        ASL_DEFAULTS["keahlian"], {
+        "-": "Lainnya", "TIDAK ADA": "Lainnya",
+        "KEBAKARAN": "Pemadam Kebakaran", "DAMKAR": "Pemadam Kebakaran",
+        "BENCANA": "Tanggap Bencana",
+        "MEDIS": "Penanganan Medis / Kesehatan",
+        "KESEHATAN": "Penanganan Medis / Kesehatan",
+    })
+
+
+def asl_normalize_jk(nilai) -> str:
+    teks_jk = teks(nilai).upper()
+    if "LAKI" in teks_jk or teks_jk in ("L", "M", "PRIA", "MALE"):
+        return "Laki-laki"
+    if "PEREMPUAN" in teks_jk or teks_jk in ("P", "WANITA", "F", "FEMALE"):
+        return "Perempuan"
+    return "Laki-laki"
+
+
+def asl_normalize_hp(nilai, nik: str) -> str:
+    hp = re.sub(r"\D", "", teks(nilai))
+    if not hp:
+        return "628" + nik[-9:]
+    if hp.startswith("0"):
+        hp = "62" + hp[1:]
+    elif hp.startswith("8"):
+        hp = "62" + hp
+    if not hp.startswith("62"):
+        hp = "62" + hp
+    if len(hp) < 10:
+        hp = "628" + nik[-9:]
+    return hp
+
+
+def asl_hp_unik(nik: str, percobaan: int = 0) -> str:
+    if percobaan <= 0:
+        return "628" + nik[-9:]
+    return "628" + nik[-6:] + f"{random.randint(100, 999)}"
+
+
+def asl_parse_nik_dob(nik: str) -> tuple[str, str]:
+    n = nik_rapi(nik)
+    if len(n) != 16:
+        raise ValueError(f"NIK tidak valid: {nik}")
+    dd = int(n[6:8])
+    mm = int(n[8:10])
+    yy = int(n[10:12])
+    if dd > 40:
+        dd -= 40
+    sekarang_yy = datetime.now().year % 100
+    tahun = 2000 + yy if yy <= sekarang_yy else 1900 + yy
+    tanggal = datetime(tahun, mm, dd)
+    return tanggal.strftime("%Y-%m-%d"), tanggal.strftime("%d%m%Y")
+
+
+def asl_tanggal_iso(nilai) -> str:
+    if isinstance(nilai, (datetime, date)):
+        return nilai.strftime("%Y-%m-%d")
+    mentah = teks(nilai)
+    if not mentah:
+        return ""
+    if re.fullmatch(r"\d{5}(?:\.\d+)?", mentah):
+        try:
+            dasar = datetime(1899, 12, 30)
+            return (dasar + timedelta(days=float(mentah))).strftime("%Y-%m-%d")
+        except Exception:
+            pass
+    for pola in ("%Y-%m-%d", "%d-%m-%Y", "%d/%m/%Y", "%Y/%m/%d", "%d %m %Y"):
+        try:
+            return datetime.strptime(mentah, pola).strftime("%Y-%m-%d")
+        except ValueError:
+            continue
+    m = re.search(r"(\d{4})-(\d{2})-(\d{2})", mentah)
+    if m:
+        return m.group(0)
+    m = re.search(r"(\d{2})[-/](\d{2})[-/](\d{4})", mentah)
+    if m:
+        return f"{m.group(3)}-{m.group(2)}-{m.group(1)}"
+    return ""
+
+
+# ------------------------------------------------------------- payload & berkas
+def asl_build_payload(row: dict) -> dict:
+    nik = nik_rapi(row.get("nik"))
+    dob_iso, _ = asl_parse_nik_dob(nik)
+    tanggal = asl_tanggal_iso(row.get("tanggal_lahir")) or dob_iso
+    jk = asl_normalize_jk(row.get("jk") or row.get("jenis_kelamin"))
+    hp = asl_normalize_hp(row.get("hp") or row.get("no_hp"), nik)
+    pendidikan = asl_normalize_pendidikan(
+        row.get("pendidikan") or row.get("pendidikan_terakhir"))
+    profesi, prof_lain = asl_normalize_profesi(
+        row.get("pekerjaan") or row.get("profesi_sebelumnya"))
+    keahlian = asl_normalize_keahlian(row.get("keahlian"))
+    bpjs = asl_map_opsi(row.get("bpjs_ketenagakerjaan") or
+                        ASL_DEFAULTS["bpjs_ketenagakerjaan"],
+                        ASL_OPSI["bpjs"], "Tidak Ada",
+                        {"TIDAK": "Tidak Ada", "YA": "Ada"})
+    insentif = asl_map_opsi(row.get("insentif_status") or
+                            ASL_DEFAULTS["insentif_status"],
+                            ASL_OPSI["insentifStatus"],
+                            "Tidak Mendapat Insentif")
+    profesi_lainnya = str(row.get("profesi_lainnya") or "").strip() or prof_lain
+    if profesi == "Lainnya" and not profesi_lainnya:
+        mentah = str(row.get("pekerjaan") or "").strip()
+        profesi_lainnya = mentah if mentah and mentah != "-" else "Anggota Satlinmas"
+
+    jk_raw = str(row.get("jumlah_keluarga") or "1").strip()
+    jk_digit = re.sub(r"\D", "", jk_raw)
+    jumlah = int(jk_digit) if jk_digit else 1
+    jumlah = str(min(20, max(0, jumlah)))
+
+    return {
+        "nama_lengkap": teks(row.get("nama") or row.get("nama_lengkap")).strip(),
+        "nik": nik,
+        "tanggal_lahir": tanggal,
+        "birth_place": teks(row.get("tempat_lahir") or row.get("birth_place")).strip() or "-",
+        "jenis_kelamin": jk,
+        "agama": asl_normalize_agama(row.get("agama")),
+        "no_hp": hp,
+        # Email sengaja dikosongkan agar tidak bentrok dengan akun ASLINMAS lain.
+        "email": "",
+        "provinsi": teks(row.get("provinsi") or ASL_DEFAULTS["provinsi"]).strip(),
+        "kabupaten": teks(row.get("kabupaten") or ASL_DEFAULTS["kabupaten"]).strip(),
+        "kecamatan": teks(row.get("kecamatan")).strip(),
+        "kelurahan": teks(row.get("desa") or row.get("kelurahan")).strip(),
+        "alamat": teks(row.get("alamat")).strip() or "-",
+        "tingkat_kepengurusan": asl_map_opsi(
+            row.get("tingkat_kepengurusan") or ASL_DEFAULTS["tingkat_kepengurusan"],
+            ASL_OPSI["tingkat"], ASL_DEFAULTS["tingkat_kepengurusan"]),
+        "kategori_status": asl_map_opsi(
+            row.get("kategori_status") or ASL_DEFAULTS["kategori_status"],
+            ASL_OPSI["kategori"], ASL_DEFAULTS["kategori_status"]),
+        "insentif_status": insentif,
+        "insentif_nominal": str(row.get("insentif_nominal") or "").strip(),
+        "keahlian": keahlian,
+        "bpjs_ketenagakerjaan": bpjs,
+        "pendidikan_terakhir": pendidikan,
+        "profesi_sebelumnya": profesi,
+        "profesi_lainnya": profesi_lainnya,
+        "jumlah_keluarga": jumlah,
+        "tanggal_expired_sk": asl_tanggal_iso(row.get("tanggal_expired_sk") or ""),
+    }
+
+
+def asl_sniff_ext(path: Path) -> str:
+    ext = path.suffix.lower()
+    if ext in {".jpg", ".jpeg", ".png", ".pdf", ".webp"}:
+        return ext
+    try:
+        with path.open("rb") as f:
+            kepala = f.read(16)
+        if kepala.startswith(b"%PDF"):
+            return ".pdf"
+        if kepala.startswith(b"\xff\xd8\xff"):
+            return ".jpg"
+        if kepala.startswith(b"\x89PNG\r\n\x1a\n"):
+            return ".png"
+        if kepala.startswith(b"RIFF") and b"WEBP" in kepala[:16]:
+            return ".webp"
+    except Exception:
+        pass
+    return ext
+
+
+def asl_guess_mime(path: Path) -> str:
+    return {
+        ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png",
+        ".pdf": "application/pdf", ".webp": "image/webp",
+    }.get(asl_sniff_ext(path), "application/octet-stream")
+
+
+def asl_convert_heic(src: Path) -> Path | None:
+    try:
+        st = src.stat()
+    except OSError:
+        return None
+    out = ASL_UPLOAD_CACHE / f"{src.stem}.{abs(hash((str(src), st.st_mtime)))}.jpg"
+    if out.exists() and out.stat().st_size >= 100:
+        return out
+    exe = shutil.which("heif-convert") or shutil.which("magick") or shutil.which("convert")
+    if not exe:
+        return None
+    try:
+        subprocess.run([exe, str(src), str(out)], check=False,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       timeout=120)
+    except Exception:
+        return None
+    return out if out.exists() and out.stat().st_size >= 100 else None
+
+
+def asl_compress_image(src: Path, max_bytes: int) -> Path | None:
+    try:
+        from PIL import Image, ImageOps
+    except Exception:
+        return None
+    try:
+        img = Image.open(src)
+        img = ImageOps.exif_transpose(img)
+        if img.mode not in ("RGB", "L"):
+            img = img.convert("RGB")
+        for max_side in (2000, 1600, 1280, 1024, 800):
+            cur = img.copy()
+            cur.thumbnail((max_side, max_side))
+            for quality in (85, 75, 65, 55, 45, 35):
+                buf = io.BytesIO()
+                cur.save(buf, format="JPEG", quality=quality, optimize=True)
+                if buf.tell() <= max_bytes:
+                    out = ASL_UPLOAD_CACHE / (
+                        f"{src.stem}.{abs(hash((str(src), src.stat().st_mtime, max_bytes, max_side, quality))) % 10**10}.jpg")
+                    if not out.exists():
+                        out.write_bytes(buf.getvalue())
+                    return out
+    except Exception:
+        return None
+    return None
+
+
+def asl_compress_pdf(src: Path, max_bytes: int) -> Path | None:
+    gs = shutil.which("gs")
+    if not gs:
+        return None
+    out = ASL_UPLOAD_CACHE / (
+        f"{src.stem}.{abs(hash((str(src), src.stat().st_mtime, max_bytes))) % 10**10}.pdf")
+    if out.exists() and out.stat().st_size <= max_bytes:
+        return out
+    for preset in ("/ebook", "/screen"):
+        try:
+            cmd = [gs, "-sDEVICE=pdfwrite", "-dCompatibilityLevel=1.4",
+                   f"-dPDFSETTINGS={preset}", "-dNOPAUSE", "-dQUIET",
+                   "-dBATCH", f"-sOutputFile={out}", str(src)]
+            subprocess.run(cmd, check=False, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=60)
+            if out.exists() and 100 < out.stat().st_size <= max_bytes:
+                return out
+        except Exception:
+            pass
+    return None
+
+
+def asl_prepare_upload_file(path: Path, field: str) -> Path | None:
+    if not path or not path.is_file():
+        return None
+    try:
+        ukuran = path.stat().st_size
+    except OSError:
+        return None
+    if ukuran < 100:
+        return None
+    kunci = (str(path), field)
+    with ASL_LOCK:
+        if kunci in ASL_PREP_CACHE:
+            return ASL_PREP_CACHE[kunci]
+    maks = 5 * 1024 * 1024 - 64 * 1024 if field == "foto_sk" else 2 * 1024 * 1024
+    ext = asl_sniff_ext(path)
+    if ext in {".heic", ".heif"}:
+        hasil = asl_convert_heic(path)
+        if hasil:
+            path, ukuran, ext = hasil, hasil.stat().st_size, ".jpg"
+        else:
+            with ASL_LOCK:
+                ASL_PREP_CACHE[kunci] = None
+            return None
+    elif ext in {".webp", ".bmp", ".gif"}:
+        # ASLINMAS lebih aman menerima JPG; konversi selalu.
+        hasil = asl_compress_image(path, maks)
+        if not hasil:
+            with ASL_LOCK:
+                ASL_PREP_CACHE[kunci] = None
+            return None
+        path, ukuran, ext = hasil, hasil.stat().st_size, ".jpg"
+    if ukuran <= maks:
+        with ASL_LOCK:
+            ASL_PREP_CACHE[kunci] = path
+        return path
+    if ext in {".jpg", ".jpeg", ".png", ".webp"}:
+        hasil = asl_compress_image(path, maks)
+    elif ext == ".pdf":
+        hasil = asl_compress_pdf(path, maks)
+    else:
+        hasil = None
+    with ASL_LOCK:
+        ASL_PREP_CACHE[kunci] = hasil
+    return hasil
+
+
+_ASL_INDEKS_GLOBAL: dict[tuple[str, str], list[Path]] | None = None
+
+
+def asl_indeks_global() -> dict[tuple[str, str], list[Path]]:
+    """Indeks nama+jenis seluruh folder data (fallback bila berkas pindah desa)."""
+    global _ASL_INDEKS_GLOBAL
+    if _ASL_INDEKS_GLOBAL is not None:
+        return _ASL_INDEKS_GLOBAL
+    indeks: dict[tuple[str, str], list[Path]] = {}
+    if DATA_DIR.is_dir():
+        for p in DATA_DIR.rglob("*"):
+            try:
+                if not p.is_file() or p.stat().st_size < 100:
+                    continue
+            except OSError:
+                continue
+            stem = p.stem
+            nama_berkas, label = (stem.split(" - ", 1) + [""])[:2] if " - " in stem else (stem, "")
+            nama_norm = norm(nama_berkas)
+            if not nama_norm:
+                continue
+            label_norm = norm(label)
+            stem_norm = norm(stem)
+            for jenis, aturan in JENIS.items():
+                if any(norm(k) in label_norm or norm(k) in stem_norm
+                       for k in aturan["kata"]):
+                    indeks.setdefault((nama_norm, jenis), []).append(p)
+    _ASL_INDEKS_GLOBAL = indeks
+    return indeks
+
+
+def asl_kandidat_berkas(row: dict, field: str) -> list[Path]:
+    """Cari semua berkas kandidat untuk satu field, urut dari yang paling utama."""
+    jenis = {"foto_profil": "foto", "foto_ktp": "ektp", "foto_sk": "sk"}.get(field)
+    if not jenis:
+        return []
+    folder = siapkan_folder_desa(siapkan_folder_kec(row.get("kecamatan") or ""),
+                                 row.get("desa") or "-")
+    hasil: list[Path] = []
+    target = norm(row.get("nama") or "")
+    kata = JENIS[jenis]["kata"]
+    if folder.is_dir():
+        for p in folder.iterdir():
+            try:
+                if not p.is_file() or p.stat().st_size < 100:
+                    continue
+            except OSError:
+                continue
+            stem = p.stem
+            nama_berkas, label = (stem.split(" - ", 1) + [""])[:2] if " - " in stem else (stem, "")
+            if norm(nama_berkas) != target:
+                continue
+            label_norm = norm(label)
+            if not any(norm(k) in label_norm or norm(k) in norm(stem) for k in kata):
+                continue
+            hasil.append(p)
+    if not hasil:
+        hasil.extend(asl_indeks_global().get((target, jenis), []))
+    unik: list[Path] = []
+    terlihat: set[str] = set()
+    for p in hasil:
+        kunci = str(p)
+        if kunci not in terlihat:
+            terlihat.add(kunci)
+            unik.append(p)
+    unik.sort(key=lambda p: (
+        0 if any(norm(k) in norm(p.stem.split(" - ", 1)[-1]) for k in kata[:1]) else 1,
+        len(p.name)))
+    return unik
+
+
+def asl_siapkan_berkas(kandidat: dict[str, list[Path]],
+                       indeks: dict[str, int]) -> tuple[dict, str]:
+    files: dict[str, tuple[str, bytes, str]] = {}
+    masalah: list[str] = []
+    for field in ("foto_profil", "foto_ktp", "foto_sk"):
+        daftar = kandidat.get(field) or []
+        i = indeks.get(field, 0)
+        src = daftar[i] if 0 <= i < len(daftar) else None
+        if not src or not src.is_file() or src.stat().st_size < 100:
+            if field in ("foto_profil", "foto_ktp"):
+                masalah.append(f"{field} tidak ditemukan")
+            continue
+        siap = asl_prepare_upload_file(src, field)
+        if not siap or not siap.is_file() or siap.stat().st_size < 100:
+            if field in ("foto_profil", "foto_ktp"):
+                masalah.append(f"{field} tidak bisa diproses ({src.name})")
+            continue
+        try:
+            nama_unggah = siap.name
+            if not siap.suffix:
+                nama_unggah = siap.name + asl_sniff_ext(siap)
+            files[field] = (nama_unggah, siap.read_bytes(), asl_guess_mime(siap))
+        except Exception as e:
+            if field in ("foto_profil", "foto_ktp"):
+                masalah.append(f"{field} gagal dibaca: {e}")
+    return files, "; ".join(masalah)
+
+
+# --------------------------------------------------------------- HTTP ASLINMAS
+class AslSesi:
+    """Sesi HTTP ringan (cookie + XSRF) tanpa dependensi requests."""
+
+    def __init__(self):
+        self.jar = http.cookiejar.CookieJar()
+        self.opener = urllib.request.build_opener(
+            urllib.request.HTTPCookieProcessor(self.jar))
+
+    def _req(self, url: str, data: bytes | None = None,
+             headers: dict | None = None, timeout: int = 60,
+             method: str | None = None):
+        h = {
+            "User-Agent": ASL_USER_AGENT,
+            "Accept-Language": "en-US,en;q=0.9,id;q=0.8",
+        }
+        if headers:
+            h.update(headers)
+        req = urllib.request.Request(url, data=data, headers=h, method=method)
+        try:
+            with self.opener.open(req, timeout=timeout) as r:
+                mentah = r.read()
+                enc = r.headers.get_content_charset() or "utf-8"
+                return r.status, mentah.decode(enc, "replace"), dict(r.headers)
+        except urllib.error.HTTPError as e:
+            mentah = e.read()
+            enc = (e.headers.get_content_charset() if e.headers else None) or "utf-8"
+            return e.code, mentah.decode(enc, "replace"), dict(e.headers or {})
+
+    def get(self, url: str, timeout: int = 45):
+        return self._req(url, timeout=timeout, method="GET")
+
+    def post(self, url: str, data: bytes, headers: dict | None = None,
+             timeout: int = 90):
+        return self._req(url, data=data, headers=headers, timeout=timeout,
+                         method="POST")
+
+    def xsrf(self) -> str:
+        for cookie in self.jar:
+            if cookie.name == "XSRF-TOKEN":
+                return urllib.parse.unquote(cookie.value)
+        return ""
+
+    def segarkan(self) -> str:
+        try:
+            self.get(ASL_DAFTAR_URL, timeout=45)
+        except Exception:
+            pass
+        return self.xsrf()
+
+
+def asl_props(teks_html: str) -> dict:
+    m = re.search(r'data-page="([^"]+)"', teks_html or "")
+    if not m:
+        return {}
+    try:
+        return json.loads(html.unescape(m.group(1))).get("props", {}) or {}
+    except Exception:
+        return {}
+
+
+def asl_cek_kta(nik: str, sesi: AslSesi | None = None,
+                percobaan: int = 3) -> tuple[str, str, dict]:
+    """Cek KTA Digital. Hasil: TERDAFTAR / BELUM / ERROR."""
+    s = sesi or AslSesi()
+    url = ASL_KTA_URL + "?nomor=" + urllib.parse.quote(nik)
+    terakhir = ""
+    for attempt in range(percobaan):
+        try:
+            kode, teks_html, _ = s.get(url, timeout=45)
+            if kode == 429:
+                terakhir = "HTTP 429 (rate limit)"
+                time.sleep(min(20, 3 * (attempt + 1)))
+                continue
+            if kode >= 500:
+                terakhir = f"HTTP {kode}"
+                time.sleep(min(10, 2 * (attempt + 1)))
+                continue
+            if kode != 200:
+                terakhir = f"HTTP {kode}"
+                time.sleep(1)
+                continue
+            props = asl_props(teks_html)
+            if props.get("notFound") is True:
+                return "BELUM", "KTA notFound", {}
+            anggota = props.get("anggota")
+            if isinstance(anggota, dict) and anggota:
+                return "TERDAFTAR", "KTA ditemukan", {
+                    "nomor_kta": str(anggota.get("nomor_kta") or
+                                     anggota.get("kode") or "").strip(),
+                    "nama": str(anggota.get("nama_lengkap") or "").strip(),
+                    "terdaftar": str(anggota.get("terdaftar") or "").strip(),
+                }
+            if props.get("notFound") is False:
+                return "TERDAFTAR", "KTA ditemukan (notFound=false)", {}
+            terakhir = "respons KTA tidak jelas"
+            time.sleep(1)
+        except Exception as e:
+            terakhir = f"{type(e).__name__}: {e}"
+            time.sleep(min(10, 2 * (attempt + 1)))
+    return "ERROR", f"gagal cek KTA: {terakhir}", {}
+
+
+def asl_cek_nik_api(nik: str, sesi: AslSesi) -> tuple[str, str, dict]:
+    """Cadangan saat halaman KTA error: cek lewat API cek-nik."""
+    for attempt in range(3):
+        try:
+            token = sesi.xsrf() or sesi.segarkan()
+            body = json.dumps({"nik": nik}).encode("utf-8")
+            kode, teks_json, _ = sesi.post(
+                ASL_CEK_NIK_URL, body,
+                headers={
+                    "Content-Type": "application/json",
+                    "Accept": "application/json",
+                    "X-Requested-With": "XMLHttpRequest",
+                    "Referer": ASL_DAFTAR_URL,
+                    "X-XSRF-TOKEN": token,
+                },
+                timeout=60,
+            )
+            if kode == 419:
+                sesi.segarkan()
+                continue
+            if kode == 429:
+                time.sleep(3 * (attempt + 1))
+                continue
+            data = json.loads(teks_json)
+            if data.get("terdaftar") is True:
+                return "TERDAFTAR", "cek-nik: terdaftar", {"terdaftar": "sudah"}
+            if data.get("terdaftar") is False:
+                return "BELUM", "cek-nik: belum terdaftar", {}
+            return "ERROR", f"cek-nik: {str(teks_json)[:160]}", {}
+        except Exception:
+            time.sleep(1.5 * (attempt + 1))
+    return "ERROR", "cek-nik gagal", {}
+
+
+def asl_multipart(fields: dict, files: dict) -> tuple[str, bytes]:
+    boundary = "----AslBoundary" + uuid.uuid4().hex
+    buf = io.BytesIO()
+    for kunci, nilai in fields.items():
+        buf.write(f"--{boundary}\r\n".encode())
+        buf.write(f'Content-Disposition: form-data; name="{kunci}"\r\n\r\n'.encode())
+        buf.write(str(nilai).encode("utf-8"))
+        buf.write(b"\r\n")
+    for kunci, (nama, isi, mime) in files.items():
+        buf.write(f"--{boundary}\r\n".encode())
+        buf.write(f'Content-Disposition: form-data; name="{kunci}"; filename="{nama}"\r\n'.encode())
+        buf.write(f"Content-Type: {mime}\r\n\r\n".encode())
+        buf.write(isi)
+        buf.write(b"\r\n")
+    buf.write(f"--{boundary}--\r\n".encode())
+    return boundary, buf.getvalue()
+
+
+def asl_post_daftar(sesi: AslSesi, data: dict,
+                    files: dict) -> tuple[int, str, dict]:
+    token = sesi.xsrf() or sesi.segarkan()
+    boundary, body = asl_multipart(data, files)
+    return sesi.post(
+        ASL_DAFTAR_URL, body,
+        headers={
+            "Content-Type": f"multipart/form-data; boundary={boundary}",
+            "Accept": "application/json, text/html, */*",
+            "Referer": ASL_DAFTAR_URL,
+            "X-Requested-With": "XMLHttpRequest",
+            "X-XSRF-TOKEN": token,
+        },
+        timeout=120,
+    )
+
+
+def asl_parse_response(kode: int, teks_html: str) -> tuple[dict, dict, dict]:
+    props = asl_props(teks_html)
+    errors = props.get("errors") or {}
+    flash = props.get("flash") or {}
+    if not props and teks_html.strip().startswith("{"):
+        try:
+            data = json.loads(teks_html)
+            props = data
+            errors = data.get("errors") or {}
+            flash = data.get("flash") or {}
+        except Exception:
+            pass
+    if not isinstance(errors, dict):
+        errors = {"_": str(errors)}
+    if not isinstance(flash, dict):
+        flash = {}
+    return props, errors, flash
+
+
+def asl_daftar(row: dict, sesi: AslSesi, kta_info: dict | None = None) -> dict:
+    """Daftarkan satu anggota dengan auto-healing dan verifikasi KTA."""
+    kta_info = kta_info or {}
+    try:
+        data = asl_build_payload(row)
+    except Exception as e:
+        return {"status": "PERLU_PERIKSA", "nik": nik_rapi(row.get("nik")),
+                "nama": teks(row.get("nama")), "alasan": f"data tidak valid: {e}",
+                "http": ""}
+    nik = data["nik"]
+    nama = data["nama_lengkap"]
+    if not data.get("kecamatan") or not data.get("kelurahan"):
+        return {"status": "GAGAL", "nik": nik, "nama": nama,
+                "alasan": "kecamatan/desa kosong", "http": ""}
+
+    kandidat = {f: asl_kandidat_berkas(row, f)
+                for f in ("foto_profil", "foto_ktp", "foto_sk")}
+    for field, key in (("foto_profil", "foto_path"),
+                       ("foto_ktp", "ktp_path"),
+                       ("foto_sk", "sk_path")):
+        path = Path(str(row.get(key) or ""))
+        if path.is_file() and path.stat().st_size >= 100:
+            lain = [p for p in kandidat.get(field, [])
+                    if p.resolve() != path.resolve()]
+            kandidat[field] = [path] + lain
+
+    indeks = {"foto_profil": 0, "foto_ktp": 0, "foto_sk": 0}
+    terakhir = ""
+    for attempt in range(1, 8):
+        files, masalah = asl_siapkan_berkas(kandidat, indeks)
+        if masalah:
+            return {"status": "TANPA_BERKAS", "nik": nik, "nama": nama,
+                    "alasan": masalah, "http": ""}
+        try:
+            kode, teks_html, _ = asl_post_daftar(sesi, data, files)
+        except Exception as e:
+            terakhir = f"NETWORK:{type(e).__name__}: {e}"
+            time.sleep(min(8, 2 * attempt))
+            continue
+
+        props, errors, flash = asl_parse_response(kode, teks_html)
+        pesan_error = (" ".join(f"{k}:{v}" for k, v in errors.items())
+                       if errors else "").lower()
+
+        # Respons bersih / sukses -> verifikasi lewat KTA (sumber kebenaran).
+        # Jangan POST ulang bila respons bersih: hindari pendaftaran ganda.
+        if not errors and (flash.get("success") or kode in (200, 201, 302)):
+            detail = "belum diverifikasi"
+            for jeda in (0, 2, 4, 6):
+                if jeda:
+                    time.sleep(jeda)
+                status, detail, info = asl_cek_kta(nik, sesi)
+                if status == "TERDAFTAR":
+                    return {"status": "TERDAFTAR", "nik": nik, "nama": nama,
+                            "alasan": f"terdaftar (KTA terverifikasi; {detail})",
+                            "http": kode,
+                            "nomor_kta": info.get("nomor_kta", ""),
+                            "terdaftar": info.get("terdaftar", "")}
+            alasan = (f"respons diterima tetapi KTA belum ditemukan: {detail}"
+                      if not flash.get("success")
+                      else f"respons sukses tetapi KTA belum ditemukan: {detail}")
+            return {"status": "GAGAL", "nik": nik, "nama": nama,
+                    "alasan": alasan + " (akan dicek ulang pada run berikutnya)",
+                    "http": kode}
+
+        if kode == 419:
+            sesi.segarkan()
+            terakhir = "CSRF kedaluwarsa, token disegarkan"
+            continue
+        if kode == 429:
+            terakhir = "HTTP 429 (rate limit)"
+            time.sleep(min(20, 3 * attempt))
+            continue
+        if kode >= 500:
+            terakhir = f"HTTP {kode}"
+            time.sleep(min(10, 2 * attempt))
+            continue
+
+        if errors:
+            # e-KTP/foto konflik -> coba berkas alternatif (nama sama).
+            if "foto_ktp" in errors and indeks["foto_ktp"] + 1 < len(kandidat.get("foto_ktp") or []):
+                indeks["foto_ktp"] += 1
+                terakhir = f"e-KTP alternatif: {errors.get('foto_ktp')}"
+                continue
+            if "foto_ktp" in errors:
+                return {"status": "PERLU_PERIKSA", "nik": nik, "nama": nama,
+                        "alasan": f"e-KTP ditolak/tidak dapat dipakai: {errors.get('foto_ktp')}",
+                        "http": kode}
+            if "foto_profil" in errors and indeks["foto_profil"] + 1 < len(kandidat.get("foto_profil") or []):
+                indeks["foto_profil"] += 1
+                terakhir = f"foto profil alternatif: {errors.get('foto_profil')}"
+                continue
+            # Nomor HP bentrok -> nomor unik dari NIK.
+            if (("no_hp" in errors or "hp" in pesan_error or "whatsapp" in pesan_error)
+                    and ("sudah" in pesan_error or "digunakan" in pesan_error
+                         or "terdaftar" in pesan_error)):
+                data["no_hp"] = asl_hp_unik(nik, attempt)
+                terakhir = f"no_hp bentrok, dicoba {data['no_hp']}"
+                continue
+            # Email bentrok -> kosongkan (email opsional).
+            if "email" in errors:
+                data["email"] = ""
+                terakhir = "email bentrok, dikosongkan"
+                continue
+            # e-KTP benar-benar dipakai akun lain dan tidak ada alternatif.
+            if "foto_ktp" in errors and "sudah digunakan" in pesan_error:
+                return {"status": "PERLU_PERIKSA", "nik": nik, "nama": nama,
+                        "alasan": f"e-KTP sudah dipakai akun ASLINMAS lain: {errors.get('foto_ktp')}",
+                        "http": kode}
+            # Sudah terdaftar / duplikat -> verifikasi.
+            if any(x in pesan_error for x in ("sudah terdaftar", "sudah digunakan",
+                                              "duplicate", "duplikat")):
+                status, detail, info = asl_cek_kta(nik, sesi)
+                if status == "TERDAFTAR":
+                    return {"status": "TERDAFTAR", "nik": nik, "nama": nama,
+                            "alasan": f"terdaftar (verifikasi KTA; {detail})",
+                            "http": kode,
+                            "nomor_kta": info.get("nomor_kta", ""),
+                            "terdaftar": info.get("terdaftar", "")}
+                status2, detail2, _ = asl_cek_nik_api(nik, sesi)
+                if status2 == "TERDAFTAR":
+                    return {"status": "TERDAFTAR", "nik": nik, "nama": nama,
+                            "alasan": f"terdaftar (verifikasi cek-nik; {detail2})",
+                            "http": kode}
+                return {"status": "GAGAL", "nik": nik, "nama": nama,
+                        "alasan": f"{pesan_error} | verifikasi: {detail} / {detail2}",
+                        "http": kode}
+            return {"status": "GAGAL", "nik": nik, "nama": nama,
+                    "alasan": "; ".join(f"{k}:{v}" for k, v in errors.items()),
+                    "http": kode}
+
+        terakhir = f"HTTP {kode} tanpa pesan jelas"
+        time.sleep(1)
+
+    status_akhir = "GAGAL"
+    if "foto_ktp" in terakhir.lower() or "e-ktp" in terakhir.lower():
+        status_akhir = "PERLU_PERIKSA"
+    return {"status": status_akhir, "nik": nik, "nama": nama,
+            "alasan": terakhir or "gagal setelah beberapa percobaan", "http": ""}
+
+
+def asl_process_one(row: dict, dry_run: bool = False) -> dict:
+    nik = nik_rapi(row.get("nik"))
+    nama = teks(row.get("nama") or row.get("nama_lengkap"))
+    base = {
+        "nik": nik, "nama": nama,
+        "kecamatan": teks(row.get("kecamatan")),
+        "desa": teks(row.get("desa") or row.get("kelurahan")),
+    }
+    sesi = AslSesi()
+    status, detail, info = asl_cek_kta(nik, sesi)
+    if status == "TERDAFTAR":
+        return {**base, "status": "TERDAFTAR",
+                "alasan": f"sudah terdaftar (KTA; {detail})", "http": "",
+                "nomor_kta": info.get("nomor_kta", ""),
+                "terdaftar": info.get("terdaftar", "")}
+    if status == "ERROR":
+        status2, detail2, info2 = asl_cek_nik_api(nik, sesi)
+        if status2 == "TERDAFTAR":
+            return {**base, "status": "TERDAFTAR",
+                    "alasan": f"sudah terdaftar (cek-nik; {detail2})", "http": "",
+                    "nomor_kta": info2.get("nomor_kta", ""),
+                    "terdaftar": info2.get("terdaftar", "")}
+        if status2 == "BELUM":
+            status, detail = "BELUM", detail2
+        else:
+            return {**base, "status": "GAGAL",
+                    "alasan": f"gagal cek status: {detail} | {detail2}", "http": ""}
+    if dry_run:
+        return {**base, "status": "BELUM",
+                "alasan": "belum terdaftar (dry-run, tidak didaftarkan)", "http": ""}
+    return {**base, **asl_daftar(row, sesi, info)}
+
+
+# ------------------------------------------------------------------ laporan
+def asl_simpan_laporan(hasil: list[dict], rows_by_nik: dict[str, dict],
+                       state: dict) -> dict:
+    ASL_LAPORAN_DIR.mkdir(parents=True, exist_ok=True)
+    stempel = datetime.now().strftime("%Y%m%d_%H%M%S")
+    json_path = ASL_LAPORAN_DIR / f"aslinmas_{stempel}.json"
+    csv_path = ASL_LAPORAN_DIR / f"aslinmas_{stempel}.csv"
+    txt_path = ASL_LAPORAN_DIR / f"aslinmas_{stempel}.txt"
+    xlsx_path = ASL_LAPORAN_DIR / f"aslinmas_{stempel}.xlsx"
+    user_csv = ASL_LAPORAN_DIR / "ASLINMAS_User_latest.csv"
+    user_xlsx = ASL_LAPORAN_DIR / "ASLINMAS_User_latest.xlsx"
+
+    jumlah = {k: 0 for k in ("TERDAFTAR", "BELUM", "GAGAL", "PERLU_PERIKSA", "TANPA_BERKAS")}
+    for r in hasil:
+        st = str(r.get("status") or "").upper()
+        if st in jumlah:
+            jumlah[st] += 1
+
+    ringkas = {
+        "ts": stempel,
+        "total": len(hasil),
+        "terdaftar": jumlah["TERDAFTAR"],
+        "belum": jumlah["BELUM"],
+        "gagal": jumlah["GAGAL"],
+        "perlu_periksa": jumlah["PERLU_PERIKSA"],
+        "tanpa_berkas": jumlah["TANPA_BERKAS"],
+        "results": hasil,
+    }
+    json_path.write_text(json.dumps(ringkas, ensure_ascii=False, indent=2),
+                         encoding="utf-8", errors="replace")
+
+    field_csv = ["nik", "nama", "kecamatan", "desa", "status", "http",
+                 "nomor_kta", "terdaftar", "alasan"]
+    with csv_path.open("w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=field_csv)
+        writer.writeheader()
+        for r in hasil:
+            writer.writerow({k: r.get(k, "") for k in field_csv})
+
+    with txt_path.open("w", encoding="utf-8") as f:
+        f.write(f"ASLINMAS sync {stempel}\n")
+        f.write(f"total={len(hasil)} terdaftar={jumlah['TERDAFTAR']} "
+                f"belum={jumlah['BELUM']} gagal={jumlah['GAGAL']} "
+                f"perlu_periksa={jumlah['PERLU_PERIKSA']} "
+                f"tanpa_berkas={jumlah['TANPA_BERKAS']}\n\n")
+        for r in hasil:
+            if str(r.get("status")).upper() in ("GAGAL", "PERLU_PERIKSA", "TANPA_BERKAS"):
+                f.write(f"[{r.get('status')}] {r.get('nik')} {r.get('nama')} - "
+                        f"{r.get('alasan')}\n")
+
+    # Susun baris kredensial (username=NIK, password=DDMMYYYY).
+    user_rows = []
+    for r in hasil:
+        nik = nik_rapi(r.get("nik"))
+        sumber = rows_by_nik.get(nik, {})
+        try:
+            _, sandi = asl_parse_nik_dob(nik)
+        except Exception:
+            sandi = ""
+        status = str(r.get("status") or "").upper()
+        label = {
+            "TERDAFTAR": "TERDAFTAR",
+            "BELUM": "BELUM TERDAFTAR",
+            "GAGAL": "GAGAL DAFTAR",
+            "PERLU_PERIKSA": "PERLU PERIKSA",
+            "TANPA_BERKAS": "BERKAS BELUM LENGKAP",
+        }.get(status, status or "-")
+        user_rows.append({
+            "Nama": r.get("nama") or sumber.get("nama", ""),
+            "NIK": nik,
+            "ID Anggota": r.get("nomor_kta", ""),
+            "Username": nik,
+            "Password": sandi,
+            "Kecamatan": r.get("kecamatan") or sumber.get("kecamatan", ""),
+            "Desa": r.get("desa") or sumber.get("desa", ""),
+            "Status": label,
+            "Terdaftar": r.get("terdaftar", ""),
+            "Update Terakhir": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "Detail": r.get("alasan", ""),
+        })
+
+    field_user = ["Nama", "NIK", "ID Anggota", "Username", "Password",
+                  "Kecamatan", "Desa", "Status", "Terdaftar",
+                  "Update Terakhir", "Detail"]
+    with user_csv.open("w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=field_user)
+        writer.writeheader()
+        writer.writerows(user_rows)
+
+    try:
+        def tulis_sheet(ws, judul_kolom: list[str], baris: list[dict],
+                        lebar: dict[str, int] | None = None):
+            ws.append(judul_kolom)
+            for sel in ws[1]:
+                sel.font = Font(bold=True, color="FFFFFF")
+                sel.fill = PatternFill("solid", fgColor="1F4E79")
+                sel.alignment = Alignment(horizontal="center")
+            for item in baris:
+                ws.append([item.get(k, "") for k in judul_kolom])
+            for i, k in enumerate(judul_kolom, 1):
+                ws.column_dimensions[get_column_letter(i)].width = (
+                    (lebar or {}).get(k, 18))
+            ws.freeze_panes = "A2"
+            if ws.max_row >= 1:
+                ws.auto_filter.ref = f"A1:{get_column_letter(len(judul_kolom))}{ws.max_row}"
+
+        wb = openpyxl.Workbook()
+        ws_ringkas = wb.active
+        ws_ringkas.title = "Ringkasan"
+        for baris in (
+            ("ASLINMAS - Ringkasan Sinkron", ""),
+            ("Waktu", stempel),
+            ("Total diproses", len(hasil)),
+            ("Sudah terdaftar", jumlah["TERDAFTAR"]),
+            ("Belum terdaftar", jumlah["BELUM"]),
+            ("Gagal daftar", jumlah["GAGAL"]),
+            ("Perlu periksa", jumlah["PERLU_PERIKSA"]),
+            ("Berkas belum lengkap", jumlah["TANPA_BERKAS"]),
+        ):
+            ws_ringkas.append(list(baris))
+        ws_ringkas.column_dimensions["A"].width = 28
+        ws_ringkas.column_dimensions["B"].width = 24
+        for sel in ws_ringkas["A"]:
+            sel.font = Font(bold=True)
+
+        tulis_sheet(wb.create_sheet("Hasil"), field_csv, hasil,
+                    {"nik": 20, "nama": 32, "kecamatan": 16, "desa": 18,
+                     "status": 16, "alasan": 60})
+        tulis_sheet(wb.create_sheet("ASLINMAS User"), field_user, user_rows,
+                    {"Nama": 32, "NIK": 20, "ID Anggota": 20, "Username": 20,
+                     "Kecamatan": 16, "Desa": 18, "Status": 16,
+                     "Terdaftar": 18, "Update Terakhir": 20, "Detail": 60})
+        wb.save(xlsx_path)
+        wb.save(user_xlsx)
+    except Exception as e:
+        catat_log(f"[ASLINMAS] Gagal tulis XLSX: {e}")
+
+    return {
+        "total": len(hasil),
+        "terdaftar": jumlah["TERDAFTAR"],
+        "belum": jumlah["BELUM"],
+        "gagal": jumlah["GAGAL"],
+        "perlu_periksa": jumlah["PERLU_PERIKSA"],
+        "tanpa_berkas": jumlah["TANPA_BERKAS"],
+        "json": str(json_path),
+        "csv": str(csv_path),
+        "txt": str(txt_path),
+        "xlsx": str(xlsx_path),
+        "user_csv": str(user_csv),
+        "user_xlsx": str(user_xlsx),
+    }
+
+
+def asl_proses_semua(baris: list[dict], state: dict, *,
+                     workers: int = 10, limit: int = 0,
+                     only_nik: set[str] | None = None,
+                     dry_run: bool = False, seed: bool = True) -> dict:
+    """Proses pendaftaran ASLINMAS untuk semua baris; hanya NIK baru yang dicek."""
+    asl_state = asl_muat_state()
+    if seed:
+        jumlah_seed = asl_muat_seed(asl_state)
+        if jumlah_seed:
+            asl_log(f"Seed state dari hasil cek KTA: {jumlah_seed} NIK TERDAFTAR")
+            asl_simpan_state(asl_state)
+
+    # Unik per NIK, NIK harus valid.
+    rows_by_nik: dict[str, dict] = {}
+    for row in baris:
+        nik = nik_rapi(row.get("nik"))
+        if len(nik) != 16 or nik in rows_by_nik:
+            continue
+        rows_by_nik[nik] = row
+    asl_log(f"Total data unik: {len(rows_by_nik)} NIK")
+
+    # Siapkan path lampiran sekali di awal (aman untuk multi-worker).
+    indeks_berkas = IndeksLokal(state)
+    for row in rows_by_nik.values():
+        for jenis, kunci in (("foto", "foto_path"), ("ektp", "ktp_path"),
+                             ("sk", "sk_path")):
+            if row.get(kunci):
+                continue
+            path = berkas_untuk(row, jenis, indeks_berkas, state)
+            row[kunci] = str(path) if path else ""
+    # Bangun indeks global sekali (fallback nama sama di desa lain) agar
+    # tidak dibangun bersamaan oleh banyak worker.
+    asl_indeks_global()
+
+    siap: list[dict] = []
+    pra_skip: list[dict] = []
+    for nik, row in rows_by_nik.items():
+        if only_nik and nik not in only_nik:
+            continue
+        entri = asl_state["nik"].get(nik) or {}
+        status = str(entri.get("status") or "").upper()
+        if status == "TERDAFTAR":
+            pra_skip.append({
+                "nik": nik, "nama": row.get("nama", ""),
+                "kecamatan": row.get("kecamatan", ""), "desa": row.get("desa", ""),
+                "status": "TERDAFTAR", "alasan": "sudah terdaftar (state, tidak dicek ulang)",
+                "http": "", "nomor_kta": entri.get("nomor_kta", ""),
+                "terdaftar": entri.get("terdaftar", ""),
+            })
+            continue
+        if status == "PERLU_PERIKSA" and not dry_run:
+            pra_skip.append({
+                "nik": nik, "nama": row.get("nama", ""),
+                "kecamatan": row.get("kecamatan", ""), "desa": row.get("desa", ""),
+                "status": "PERLU_PERIKSA",
+                "alasan": entri.get("alasan", "perlu pemeriksaan manual"),
+                "http": "", "nomor_kta": entri.get("nomor_kta", ""),
+                "terdaftar": entri.get("terdaftar", ""),
+            })
+            continue
+        siap.append(row)
+
+    if limit and limit > 0:
+        siap = siap[:limit]
+    total = len(siap)
+    asl_log(f"Siap diproses: {total} NIK | dilewati (sudah terdaftar/manual): "
+            f"{len(pra_skip)}")
+
+    daftar_hasil: list[dict] = list(pra_skip)
+    if total:
+        jumlah_terdaftar = jumlah_gagal = jumlah_perlu = jumlah_belum = jumlah_tanpa = 0
+        selesai = 0
+        workers = max(1, min(int(workers or 10), 20))
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            futures = {ex.submit(asl_process_one, row, dry_run): row
+                       for row in siap}
+            for future in as_completed(futures):
+                row = futures[future]
+                try:
+                    res = future.result()
+                except Exception as e:
+                    res = {
+                        "nik": nik_rapi(row.get("nik")),
+                        "nama": row.get("nama", ""),
+                        "kecamatan": row.get("kecamatan", ""),
+                        "desa": row.get("desa", ""),
+                        "status": "GAGAL", "alasan": f"EXC:{type(e).__name__}: {e}",
+                        "http": "",
+                    }
+                nik = nik_rapi(res.get("nik"))
+                entri = asl_state["nik"].get(nik) or {}
+                entri.update({
+                    "nama": res.get("nama", ""),
+                    "kecamatan": res.get("kecamatan", ""),
+                    "desa": res.get("desa", ""),
+                    "nomor_kta": res.get("nomor_kta", ""),
+                    "terdaftar": res.get("terdaftar", ""),
+                    "alasan": res.get("alasan", ""),
+                    "diperbarui": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                })
+                status = str(res.get("status") or "").upper()
+                if status == "GAGAL":
+                    entri["percobaan"] = int(entri.get("percobaan") or 0) + 1
+                    if entri["percobaan"] >= 8:
+                        status = "PERLU_PERIKSA"
+                        res["status"] = status
+                        res["alasan"] = (str(res.get("alasan") or "") +
+                                         " | batas 8 percobaan, perlu periksa manual").strip(" |")
+                        entri["alasan"] = res["alasan"]
+                elif status == "TERDAFTAR":
+                    entri["percobaan"] = 0
+                entri["status"] = status or "GAGAL"
+                asl_state["nik"][nik] = entri
+                daftar_hasil.append(res)
+                selesai += 1
+
+                if status == "TERDAFTAR":
+                    jumlah_terdaftar += 1
+                elif status == "BELUM":
+                    jumlah_belum += 1
+                elif status == "PERLU_PERIKSA":
+                    jumlah_perlu += 1
+                elif status == "TANPA_BERKAS":
+                    jumlah_tanpa += 1
+                else:
+                    jumlah_gagal += 1
+
+                if (selesai % 10 == 0 or selesai == total
+                        or status in ("PERLU_PERIKSA",)):
+                    asl_log(
+                        f"Progres {selesai}/{total} | terdaftar={jumlah_terdaftar} "
+                        f"gagal={jumlah_gagal} perlu_periksa={jumlah_perlu} "
+                        f"tanpa_berkas={jumlah_tanpa} belum={jumlah_belum}")
+                    asl_simpan_state(asl_state)
+
+    asl_simpan_state(asl_state)
+    ringkas = asl_simpan_laporan(daftar_hasil, rows_by_nik, asl_state)
+
+    garis("-")
+    hasil("ASLINMAS total diproses", ringkas["total"])
+    hasil("ASLINMAS sudah terdaftar", ringkas["terdaftar"])
+    hasil("ASLINMAS belum terdaftar", ringkas["belum"], salah=bool(ringkas["belum"]))
+    hasil("ASLINMAS gagal daftar", ringkas["gagal"], salah=bool(ringkas["gagal"]))
+    hasil("ASLINMAS perlu periksa", ringkas["perlu_periksa"],
+          salah=bool(ringkas["perlu_periksa"]))
+    hasil("ASLINMAS berkas belum lengkap", ringkas["tanpa_berkas"],
+          salah=bool(ringkas["tanpa_berkas"]))
+    hasil("Laporan ASLINMAS", Path(ringkas["xlsx"]).name)
+    hasil("Kredensial ASLINMAS", Path(ringkas["user_xlsx"]).name)
+    return ringkas
+
+
 # =============================================================== 10. ALUR UTAMA
 
 
@@ -2302,6 +3642,9 @@ PERTAHANKAN_NAMA = {
     ".gitignore",
     ".sinkron_drive_state.json",
     ".sinkron_semua_state.json",
+    ".sinkron_aslinmas_state.json",
+    ".download_drive_state.json",
+    "laporan_aslinmas",
     "sinkron_semua.log",
     "bin",
     ".venv",
@@ -2572,8 +3915,12 @@ def ambil_nik_simlinmas() -> set[str]:
     return set(ambil_member_simlinmas().keys())
 
 
-def proses_semua_otomatis(remote_diminta: str, rekap: Path, upload: bool = True, mode_upload: str = "insert") -> int:
-    """Alur lengkap: Preflight -> Sinkron Drive -> Bandingkan SIMLINMAS -> Download/Kompress -> Excel -> Upload."""
+def proses_semua_otomatis(remote_diminta: str, rekap: Path, upload: bool = True,
+                          mode_upload: str = "insert", aslinmas: bool = True,
+                          asl_workers: int = 10, asl_limit: int = 0,
+                          asl_only_nik: set[str] | None = None,
+                          asl_dry_run: bool = False) -> int:
+    """Alur lengkap: Preflight -> Sinkron Drive -> SIMLINMAS -> ASLINMAS."""
     judul("MULAI PROSES OTOMATIS")
     info(f"Waktu mulai : {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
     info(f"Rekap       : {rekap}")
@@ -2596,8 +3943,31 @@ def proses_semua_otomatis(remote_diminta: str, rekap: Path, upload: bool = True,
     else:
         catat("Cek SIMLINMAS dilewati (mode tanpa upload / modul bulk/relay tidak tersedia).")
 
-    # 3) Sinkron Drive, bandingkan, download hanya yang belum ada
-    data = sinkron(remote, rekap, nik_sudah_server=nik_sudah_server, filter_server=(mode_upload != "sync"))
+    # 2b) Muat state ASLINMAS supaya NIK yang sudah terdaftar tidak diunduh ulang.
+    asl_terdaftar: set[str] = set()
+    if aslinmas:
+        state_asl_awal = asl_muat_state()
+        # Seed dari hasil cek KTA bila state masih kosong: mempercepat run
+        # pertama karena NIK yang sudah terdaftar tidak perlu diunduh/dicek.
+        try:
+            jumlah_seed = asl_muat_seed(state_asl_awal)
+            if jumlah_seed:
+                asl_simpan_state(state_asl_awal)
+                catat(f"[ASLINMAS] Seed state: {jumlah_seed} NIK sudah terdaftar")
+        except Exception as e:
+            catat(f"[ASLINMAS] Seed state dilewati: {e}")
+        asl_terdaftar = {
+            nik for nik, entri in (state_asl_awal.get("nik") or {}).items()
+            if str((entri or {}).get("status") or "").upper() == "TERDAFTAR"
+        }
+        catat(f"[ASLINMAS] NIK sudah terdaftar di state: {len(asl_terdaftar)}")
+
+    # 3) Sinkron Drive, bandingkan, download hanya yang belum ada / belum terdaftar
+    data = sinkron(remote, rekap, nik_sudah_server=nik_sudah_server,
+                   filter_server=(mode_upload != "sync"),
+                   unduh_semua=aslinmas,
+                   nik_skip_unduh=asl_terdaftar if aslinmas else None,
+                   lengkap=aslinmas)
 
     tanggal = datetime.now().strftime("%Y%m%d")
     keluaran = HERE / f"bulk-simlinmas-ponorogo-siap-{tanggal}.xlsx"
@@ -2630,12 +4000,31 @@ def proses_semua_otomatis(remote_diminta: str, rekap: Path, upload: bool = True,
             berhasil_up_final += berhasil_up2
             gagal_up_final = gagal_up2
 
+    # 6) Pendaftaran otomatis ke ASLINMAS (KTA Digital + daftar anggota baru)
+    asl_rep: dict = {}
+    if aslinmas:
+        langkah("6", "Pendaftaran otomatis ke ASLINMAS (cek KTA Digital)")
+        try:
+            asl_rep = asl_proses_semua(
+                data.get("baris_semua", data["baris"]), data["state"],
+                workers=asl_workers, limit=asl_limit,
+                only_nik=asl_only_nik, dry_run=asl_dry_run,
+            )
+        except Exception as e:
+            catat(f"[ASLINMAS] Gagal total: {type(e).__name__}: {e}")
+            asl_rep = {"gagal": -1, "error": str(e)}
+    else:
+        catat("Pendaftaran ASLINMAS dilewati (--tanpa-aslinmas).")
+
     # Tulis ringkasan markdown untuk GitHub Step Summary
     try:
         stat_berkas = data.get("stat_berkas", {}) or {}
         total_server_awal = len(nik_sudah_server) if nik_sudah_server else 0
         total_baris = len(data.get("baris", []))  # after filter
-        status = "✅ Sukses" if gagal_up_final == 0 else f"⚠️ Selesai dengan {gagal_up_final} gagal"
+        asl_gagal = int(asl_rep.get("gagal", 0) or 0)
+        asl_perlu = int(asl_rep.get("perlu_periksa", 0) or 0)
+        status = "✅ Sukses" if (gagal_up_final == 0 and asl_gagal <= 0) else \
+                 f"⚠️ Selesai dengan {gagal_up_final} gagal SIMLINMAS / {asl_gagal} gagal ASLINMAS"
         summary = f"""## Sinkron Satlinmas - {status}
 
 | Metrik | Nilai |
@@ -2644,13 +4033,19 @@ def proses_semua_otomatis(remote_diminta: str, rekap: Path, upload: bool = True,
 | NIK di SIMLINMAS (sebelum run) | {total_server_awal} |
 | Data diproses (belum ada di SIMLINMAS) | {total_baris} |
 | Berhasil upload ke SIMLINMAS | {berhasil_up_final} |
-| Gagal upload | {gagal_up_final} |
+| Gagal upload SIMLINMAS | {gagal_up_final} |
+| ASLINMAS sudah terdaftar | {asl_rep.get('terdaftar', 0)} |
+| ASLINMAS belum terdaftar | {asl_rep.get('belum', 0)} |
+| ASLINMAS gagal daftar | {asl_gagal} |
+| ASLINMAS perlu periksa manual | {asl_perlu} |
+| ASLINMAS berkas belum lengkap | {asl_rep.get('tanpa_berkas', 0)} |
 | SK dikonversi ke PDF | {stat_berkas.get('sk_ke_pdf', 0)} |
 | Foto/KTP dikonversi ke JPG | {stat_berkas.get('foto_ke_jpg', 0)} |
 | Berkas terkompresi (<1MB) | {stat_berkas.get('kompres_ok', 0)} / {stat_berkas.get('kompres_total', 0)} |
 | Gagal kompres | {stat_berkas.get('kompres_gagal', 0)} |
 
 > Proses via GitHub Actions + relay. Lampiran ephemeral (tidak disimpan di repo).
+> Laporan & kredensial ASLINMAS: `laporan_aslinmas/ASLINMAS_User_latest.xlsx`.
 """
         (HERE / "ringkasan_sinkron.md").write_text(summary, encoding="utf-8")
     except Exception as e:
@@ -2683,26 +4078,67 @@ def default_keluaran() -> Path:
     return path
 
 
+def proses_aslinmas_saja(remote_diminta: str, rekap: Path, workers: int = 10,
+                         limit: int = 0, only_nik: set[str] | None = None,
+                         dry_run: bool = False) -> int:
+    """Alur ASLINMAS saja: Drive (rclone) -> unduh/kompres -> cek KTA -> daftar."""
+    judul("PROSES ASLINMAS SAJA")
+    info(f"Waktu mulai : {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+    remote = pilih_remote(remote_diminta)
+    cek_koneksi(remote)
+    baik(f"Koneksi Google Drive OK: {remote}")
+
+    state_asl = asl_muat_state()
+    try:
+        jumlah_seed = asl_muat_seed(state_asl)
+        if jumlah_seed:
+            asl_simpan_state(state_asl)
+            catat(f"[ASLINMAS] Seed state: {jumlah_seed} NIK sudah terdaftar")
+    except Exception as e:
+        catat(f"[ASLINMAS] Seed state dilewati: {e}")
+    terdaftar = {
+        nik for nik, entri in (state_asl.get("nik") or {}).items()
+        if str((entri or {}).get("status") or "").upper() == "TERDAFTAR"
+    }
+    catat(f"[ASLINMAS] NIK sudah terdaftar di state: {len(terdaftar)}")
+
+    data = sinkron(remote, rekap, nik_sudah_server=terdaftar,
+                   filter_server=True, unduh_semua=True,
+                   nik_skip_unduh=terdaftar, label_filter="ASLINMAS",
+                   lengkap=True)
+    rep = asl_proses_semua(data.get("baris_semua", data["baris"]), data["state"],
+                           workers=workers, limit=limit, only_nik=only_nik,
+                           dry_run=dry_run)
+    garis("=")
+    hasil("Log detail", str(LOG_FILE))
+    if rep.get("gagal", 0) > 0:
+        catat(f"ASLINMAS selesai dengan {rep.get('gagal')} gagal; akan dicoba lagi pada run berikutnya.")
+        return 1
+    baik("Pendaftaran ASLINMAS selesai.")
+    return 0
+
+
 def menu_interaktif() -> int:
     judul("SINKRON SEMUA SATLINMAS PONOROGO (MANDIRI)")
     print("""
   Pilih mode operasional:
-    1. PROSES LENGKAP OTOMATIS (Sinkron + Kompres + Upload ke SIMLINMAS) [REKOMENDASI]
+    1. PROSES LENGKAP OTOMATIS (Sinkron + Kompres + SIMLINMAS + ASLINMAS) [REKOMENDASI]
     2. Sinkron Drive + Unduh + Kompres + Buat Excel Saja (Tanpa Upload)
     3. Standarkan Format & Kompres Seluruh Berkas Lokal (< 1 MB, JPG & PDF)
     4. Upload Data BARU ke SIMLINMAS Saja (dengan Auto-Healing)
     5. Cek Koneksi Google Drive & SIMLINMAS
     6. Bersihkan File Sampah / Tidak Terpakai
+    7. ASLINMAS Saja (Cek KTA Digital + Daftar Anggota Baru)
     0. Keluar
 """)
     while True:
-        pilih = input("  Masukkan pilihan [1/2/3/4/5/6/0]: ").strip()
+        pilih = input("  Masukkan pilihan [1/2/3/4/5/6/7/0]: ").strip()
         if pilih == "0":
             return 0
         if pilih == "1":
             return proses_semua_otomatis("", REKAP_BAWAAN, upload=True)
         if pilih == "2":
-            return proses_semua_otomatis("", REKAP_BAWAAN, upload=False)
+            return proses_semua_otomatis("", REKAP_BAWAAN, upload=False, aslinmas=False)
         if pilih == "3":
             standarkan_dan_kompres_semua_berkas()
             return 0
@@ -2722,19 +4158,32 @@ def menu_interaktif() -> int:
         if pilih == "6":
             bersihkan_sampah(kering=False)
             return 0
+        if pilih == "7":
+            return proses_aslinmas_saja("", REKAP_BAWAAN)
         catat("Pilihan tidak valid, silakan masukkan nomor yang tersedia.")
 
 
 def buat_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="sinkron_semua.py",
-        description="All-in-One: Sinkron Google Drive, standardisasi format, kompresi < 1 MB, dan upload SIMLINMAS."
+        description="All-in-One: Sinkron Google Drive, kompresi < 1 MB, upload SIMLINMAS, dan daftar ASLINMAS."
     )
     parser.add_argument("perintah", nargs="?", default="",
-                        choices=["", "all", "sinkron", "upload", "kompres", "cek", "bersihkan", "perbarui"],
-                        help="all=sinkron+upload baru; perbarui=sync semua (update NIK sama+insert baru); sinkron=tanpa upload; upload=upload saja; kompres=format & kompres saja; bersihkan=hapus file sampah")
+                        choices=["", "all", "aslinmas", "sinkron", "upload", "kompres", "cek", "bersihkan", "perbarui"],
+                        help="all=sinkron+SIMLINMAS+ASLINMAS; aslinmas=ASLINMAS saja; perbarui=sync semua (update+insert); sinkron=tanpa upload; upload=upload SIMLINMAS saja; kompres=format & kompres saja; bersihkan=hapus file sampah")
     parser.add_argument("--remote", default="", help="nama remote rclone (mis. gdrive)")
-    parser.add_argument("--rekap", default=str(REKAP_BAWAAN), help="file rekap utama")
+    parser.add_argument("--rekap", default="", help="file rekap utama (default: DATA_DIR/Rekap ...)")
+    parser.add_argument("--data-dir", default="", help="folder DATA SATLINMAS PONOROGO (default: folder repo)")
+    parser.add_argument("--tanpa-aslinmas", action="store_true",
+                        help="mode all/perbarui: hanya SIMLINMAS, lewati ASLINMAS")
+    parser.add_argument("--aslinmas-workers", type=int, default=10,
+                        help="jumlah worker paralel ASLINMAS (default 10)")
+    parser.add_argument("--aslinmas-limit", type=int, default=0,
+                        help="batasi jumlah NIK ASLINMAS yang diproses (0=semua)")
+    parser.add_argument("--aslinmas-only-nik", default="",
+                        help="proses NIK tertentu saja (pisah koma)")
+    parser.add_argument("--aslinmas-dry-run", action="store_true",
+                        help="hanya cek KTA, tidak mendaftarkan")
     return parser
 
 
@@ -2742,17 +4191,45 @@ def main(argv: list[str] | None = None) -> int:
     args = buat_parser().parse_args(argv)
     if args.perintah in {"all", "perbarui", "upload", "cek"} and not RELAY_TOKEN:
         raise RuntimeError("SIMLINMAS_RELAY_TOKEN wajib diatur lewat environment/.env lokal atau GitHub Secret.")
-    rekap = Path(args.rekap)
+
+    global DATA_DIR, REKAP_BAWAAN
+    if args.data_dir:
+        DATA_DIR = Path(args.data_dir).expanduser().resolve()
+        REKAP_BAWAAN = DATA_DIR / "Rekap Pendataan Satlinmas - Kabupaten Ponorogo (Utama).xlsx"
+    rekap = (Path(args.rekap).expanduser() if args.rekap
+             else REKAP_BAWAAN)
+    only_nik = {nik_rapi(x) for x in (args.aslinmas_only_nik or "").split(",") if nik_rapi(x)}
+    only_nik = only_nik or None
 
     try:
         if args.perintah == "" or args.perintah is None:
             return menu_interaktif()
         if args.perintah == "all":
-            return proses_semua_otomatis(args.remote, rekap, upload=True, mode_upload="insert")
+            return proses_semua_otomatis(
+                args.remote, rekap, upload=True, mode_upload="insert",
+                aslinmas=not args.tanpa_aslinmas,
+                asl_workers=args.aslinmas_workers,
+                asl_limit=args.aslinmas_limit,
+                asl_only_nik=only_nik,
+                asl_dry_run=args.aslinmas_dry_run,
+            )
+        if args.perintah == "aslinmas":
+            return proses_aslinmas_saja(
+                args.remote, rekap, workers=args.aslinmas_workers,
+                limit=args.aslinmas_limit, only_nik=only_nik,
+                dry_run=args.aslinmas_dry_run,
+            )
         if args.perintah == "perbarui":
-            return proses_semua_otomatis(args.remote, rekap, upload=True, mode_upload="sync")
+            return proses_semua_otomatis(
+                args.remote, rekap, upload=True, mode_upload="sync",
+                aslinmas=not args.tanpa_aslinmas,
+                asl_workers=args.aslinmas_workers,
+                asl_limit=args.aslinmas_limit,
+                asl_only_nik=only_nik,
+                asl_dry_run=args.aslinmas_dry_run,
+            )
         if args.perintah == "sinkron":
-            return proses_semua_otomatis(args.remote, rekap, upload=False)
+            return proses_semua_otomatis(args.remote, rekap, upload=False, aslinmas=False)
         if args.perintah == "kompres":
             standarkan_dan_kompres_semua_berkas()
             return 0

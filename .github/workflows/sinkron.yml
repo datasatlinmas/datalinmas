@@ -49,10 +49,12 @@ jobs:
           chmod 600 ~/.config/rclone/rclone.conf
 
       - name: Restore cache state kecil (opsional)
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: |
             bulklinmas/.sinkron_semua_state.json
+            bulklinmas/.sinkron_aslinmas_state.json
+            bulklinmas/.download_drive_state.json
           key: satlinmas-state-${{ runner.os }}-${{ github.run_id }}
           restore-keys: |
             satlinmas-state-${{ runner.os }}-
@@ -69,6 +71,16 @@ jobs:
         run: |
           python3 -u sinkron_semua.py all
 
+      - name: Simpan cache state (agar run berikutnya inkremental)
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            bulklinmas/.sinkron_semua_state.json
+            bulklinmas/.sinkron_aslinmas_state.json
+            bulklinmas/.download_drive_state.json
+          key: satlinmas-state-${{ runner.os }}-${{ github.run_id }}
+
       - name: Tulis ringkasan ke GitHub Step Summary
         if: always()
         run: |
@@ -80,6 +92,18 @@ jobs:
             tail -120 bulklinmas/sinkron_semua.log >> "$GITHUB_STEP_SUMMARY"
             echo '```' >> "$GITHUB_STEP_SUMMARY"
           fi
+
+      - name: Simpan laporan ASLINMAS (opsional)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: laporan-aslinmas-${{ github.run_id }}
+          path: |
+            bulklinmas/laporan_aslinmas/ASLINMAS_User_latest.xlsx
+            bulklinmas/laporan_aslinmas/ASLINMAS_User_latest.csv
+            bulklinmas/laporan_aslinmas/*.txt
+          if-no-files-found: ignore
+          retention-days: 7
 
       - name: Cleanup data besar (ephemeral)
         if: always()

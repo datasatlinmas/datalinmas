@@ -17,3 +17,9 @@
 **/berkas/
 **/private/
 **/session.json
+
+# State & laporan operasional (berisi NIK/kredensial, jangan di-commit)
+bulklinmas/.sinkron_semua_state.json
+bulklinmas/.sinkron_aslinmas_state.json
+bulklinmas/.download_drive_state.json
+bulklinmas/laporan_aslinmas/
