@@ -4721,7 +4721,7 @@ def asl_login_anggota(sesi: AslSesi, nik: str, password: str) -> tuple[bool, str
     token = sesi.xsrf() or sesi.segarkan()
     body = json.dumps({"identifier": nik, "password": password, "remember": False}).encode("utf-8")
     kode, teks_resp = 0, ""
-    for attempt in range(3):
+    for attempt in range(6):
         try:
             kode, teks_resp, _ = sesi.post(
                 "https://aslinmas.id/anggota/login",
@@ -4736,7 +4736,7 @@ def asl_login_anggota(sesi: AslSesi, nik: str, password: str) -> tuple[bool, str
                 timeout=45,
             )
             if kode == 429:
-                time.sleep(min(20, 5 * (attempt + 1)))
+                time.sleep(min(60, 15 * (attempt + 1)))
                 token = sesi.xsrf() or sesi.segarkan()
                 continue
             if kode in (419, 403):
@@ -4744,9 +4744,9 @@ def asl_login_anggota(sesi: AslSesi, nik: str, password: str) -> tuple[bool, str
                 continue
             break
         except Exception as e:
-            if attempt == 2:
+            if attempt == 5:
                 return False, f"login error: {e}"
-            time.sleep(2 * (attempt + 1))
+            time.sleep(3 * (attempt + 1))
     # Verifikasi login: halaman edit harus mengembalikan props anggota
     try:
         kode2, html2, _ = sesi.get("https://aslinmas.id/anggota/portal/edit", timeout=45)
