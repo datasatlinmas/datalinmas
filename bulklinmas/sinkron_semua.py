@@ -4720,21 +4720,33 @@ def asl_login_anggota(sesi: AslSesi, nik: str, password: str) -> tuple[bool, str
         pass
     token = sesi.xsrf() or sesi.segarkan()
     body = json.dumps({"identifier": nik, "password": password, "remember": False}).encode("utf-8")
-    try:
-        kode, teks_resp, _ = sesi.post(
-            "https://aslinmas.id/anggota/login",
-            body,
-            headers={
-                "Content-Type": "application/json",
-                "Accept": "application/json, text/html, */*",
-                "X-Requested-With": "XMLHttpRequest",
-                "Referer": "https://aslinmas.id/anggota",
-                "X-XSRF-TOKEN": token,
-            },
-            timeout=45,
-        )
-    except Exception as e:
-        return False, f"login error: {e}"
+    kode, teks_resp = 0, ""
+    for attempt in range(3):
+        try:
+            kode, teks_resp, _ = sesi.post(
+                "https://aslinmas.id/anggota/login",
+                body,
+                headers={
+                    "Content-Type": "application/json",
+                    "Accept": "application/json, text/html, */*",
+                    "X-Requested-With": "XMLHttpRequest",
+                    "Referer": "https://aslinmas.id/anggota",
+                    "X-XSRF-TOKEN": token,
+                },
+                timeout=45,
+            )
+            if kode == 429:
+                time.sleep(min(20, 5 * (attempt + 1)))
+                token = sesi.xsrf() or sesi.segarkan()
+                continue
+            if kode in (419, 403):
+                token = sesi.xsrf() or sesi.segarkan()
+                continue
+            break
+        except Exception as e:
+            if attempt == 2:
+                return False, f"login error: {e}"
+            time.sleep(2 * (attempt + 1))
     # Verifikasi login: halaman edit harus mengembalikan props anggota
     try:
         kode2, html2, _ = sesi.get("https://aslinmas.id/anggota/portal/edit", timeout=45)
