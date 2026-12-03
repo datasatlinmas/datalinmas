@@ -1863,13 +1863,18 @@ def sinkron(remote: str, rekap: Path, batas: int = 0, tanpa_unduh: bool = False,
     langkah("3", "Pemeriksaan & Pengunduhan Lampiran Baru")
     laporan: list[dict] = list(laporan_awal)
     if unduh_semua:
-        # Unduh untuk: (a) NIK yang masih perlu dikirim ke SIMLINMAS, dan
-        # (b) NIK yang belum TERDAFTAR di ASLINMAS. NIK yang sudah terdaftar di
-        # kedua tujuan tidak perlu diunduh ulang (hemat waktu & bandwidth).
+        # Efisien: cek status ASLINMAS by NIK dulu (KTA, tanpa unduh lampiran),
+        # lalu unduh hanya untuk NIK yang masih perlu diproses SIMLINMAS/ASLINMAS.
         nik_simlinmas = {b["nik"] for b in baris_unik}
-        nik_lewati = nik_skip_unduh or set()
+        try:
+            nik_terdaftar_asl = asl_precheck_kta_massal(baris_semua, workers=20)
+        except Exception as e:
+            catat(f"[ASLINMAS] Precheck KTA gagal, fallback ke state: {e}")
+            nik_terdaftar_asl = set(nik_skip_unduh or set())
         target_unduh = [b for b in baris_semua
-                        if b["nik"] in nik_simlinmas or b["nik"] not in nik_lewati]
+                        if b["nik"] in nik_simlinmas or b["nik"] not in nik_terdaftar_asl]
+        catat(f"Target unduh efisien: {len(target_unduh)} dari {len(baris_semua)} NIK "
+              f"(SIMLINMAS belum={len(nik_simlinmas)}, ASLINMAS terdaftar={len(nik_terdaftar_asl)})")
     else:
         target_unduh = list(baris_unik)
     total = len(target_unduh)
@@ -3472,6 +3477,100 @@ def asl_simpan_laporan(hasil: list[dict], rows_by_nik: dict[str, dict],
         "user_csv": str(user_csv),
         "user_xlsx": str(user_xlsx),
     }
+
+
+def asl_precheck_kta_massal(baris: list[dict], *, workers: int = 20,
+                             seed: bool = True) -> set[str]:
+    """Cek KTA Digital massal (tanpa unduh lampiran) untuk menentukan NIK yang
+    sudah terdaftar di ASLINMAS. Mengembalikan set NIK TERDAFTAR."""
+    asl_state = asl_muat_state()
+    if seed:
+        try:
+            tambah = asl_muat_seed(asl_state)
+            if tambah:
+                asl_simpan_state(asl_state)
+                asl_log(f"Seed state: {tambah} NIK TERDAFTAR")
+        except Exception as e:
+            asl_log(f"Seed state dilewati: {e}")
+
+    seen: set[str] = set()
+    kandidat: list[dict] = []
+    for row in baris:
+        nik = nik_rapi(row.get("nik"))
+        if len(nik) != 16 or nik in seen:
+            continue
+        seen.add(nik)
+        entri = asl_state["nik"].get(nik) or {}
+        status = str(entri.get("status") or "").upper()
+        if status in ("TERDAFTAR", "PERLU_PERIKSA"):
+            continue
+        kandidat.append({"nik": nik, "nama": teks(row.get("nama"))})
+
+    total = len(kandidat)
+    terdaftar = {
+        nik for nik, e in (asl_state.get("nik") or {}).items()
+        if str((e or {}).get("status") or "").upper() == "TERDAFTAR"
+    }
+    if not kandidat:
+        asl_log(f"Precheck KTA: semua {len(seen)} NIK sudah punya status final; "
+                f"TERDAFTAR={len(terdaftar)}")
+        return terdaftar
+
+    asl_log(f"Precheck KTA massal: {total} NIK belum diketahui (workers={workers})")
+    selesai = baru_terdaftar = 0
+    lock = threading.Lock()
+
+    def _cek(item: dict) -> tuple[str, str, str, dict]:
+        nik = item["nik"]
+        sesi = AslSesi()
+        status, detail, info = asl_cek_kta(nik, sesi)
+        if status == "ERROR":
+            status2, detail2, info2 = asl_cek_nik_api(nik, sesi)
+            if status2 in ("TERDAFTAR", "BELUM"):
+                status, detail, info = status2, detail2, info2
+        return nik, status, detail, info
+
+    with ThreadPoolExecutor(max_workers=max(1, min(int(workers or 20), 30))) as ex:
+        futures = {ex.submit(_cek, it): it for it in kandidat}
+        for fut in as_completed(futures):
+            it = futures[fut]
+            try:
+                nik, status, detail, info = fut.result()
+            except Exception as e:
+                nik, status, detail, info = it["nik"], "ERROR", f"EXC:{type(e).__name__}: {e}", {}
+            with lock:
+                entri = asl_state["nik"].get(nik) or {}
+                entri.update({
+                    "nama": it.get("nama", ""),
+                    "alasan": detail,
+                    "diperbarui": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                })
+                if status == "TERDAFTAR":
+                    entri["status"] = "TERDAFTAR"
+                    entri["nomor_kta"] = info.get("nomor_kta", "")
+                    entri["terdaftar"] = info.get("terdaftar", "")
+                    entri["percobaan"] = 0
+                    baru_terdaftar += 1
+                elif status == "BELUM":
+                    # Biarkan status BELUM/GAGAL sebelumnya; cukup catat terakhir dicek.
+                    if str(entri.get("status") or "").upper() not in ("PERLU_PERIKSA",):
+                        entri["status"] = "BELUM"
+                # ERROR: jangan ubah status final; akan dicoba saat pendaftaran.
+                asl_state["nik"][nik] = entri
+                selesai += 1
+                if selesai % 50 == 0 or selesai == total:
+                    terdaftar_now = sum(1 for v in asl_state["nik"].values()
+                                        if str(v.get("status") or "").upper() == "TERDAFTAR")
+                    asl_log(f"Precheck KTA {selesai}/{total} | TERDAFTAR total={terdaftar_now} | baru={baru_terdaftar}")
+                    asl_simpan_state(asl_state)
+
+    asl_simpan_state(asl_state)
+    terdaftar = {
+        nik for nik, e in (asl_state.get("nik") or {}).items()
+        if str((e or {}).get("status") or "").upper() == "TERDAFTAR"
+    }
+    asl_log(f"Precheck KTA selesai: TERDAFTAR={len(terdaftar)} (baru {baru_terdaftar})")
+    return terdaftar
 
 
 def asl_proses_semua(baris: list[dict], state: dict, *,
