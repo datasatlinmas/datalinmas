@@ -4443,16 +4443,23 @@ Laporan: `laporan_status_realtime/status_realtime_latest.xlsx`
 
 def _load_rows_cek(rekap: Path, remote_diminta: str, *, limit: int = 0, only_nik: set[str] | None = None) -> list[dict]:
     baris: list[dict] = []
-    if rekap.is_file():
-        try:
-            baris = baca_baris_kecamatan(rekap, "")
-        except Exception as e:
-            catat(f"Gagal baca Rekap: {e}")
-    if not baris:
+    # Prioritaskan data lengkap dari Google Drive (rclone) bila tersedia,
+    # karena Rekap di repo bisa hanya subset. Fallback ke Rekap lokal.
+    try:
         remote = pilih_remote(remote_diminta)
         cek_koneksi(remote)
-        data = sinkron(remote, rekap, tanpa_unduh=True, filter_server=False)
+        data = sinkron(remote, rekap, tanpa_unduh=True, filter_server=False, lengkap=True)
         baris = data.get("baris_semua") or data.get("baris") or []
+        if baris:
+            baik(f"Data lengkap dari Drive: {len(baris)} baris")
+    except Exception as e:
+        catat(f"Gagal ambil data lengkap dari Drive: {e}")
+    if not baris and rekap.is_file():
+        try:
+            baris = baca_baris_kecamatan(rekap, "")
+            catat(f"Fallback data dari Rekap: {len(baris)} baris")
+        except Exception as e:
+            catat(f"Gagal baca Rekap: {e}")
     rows_by_nik: dict[str, dict] = {}
     for row in baris:
         nik = nik_rapi(row.get("nik"))
