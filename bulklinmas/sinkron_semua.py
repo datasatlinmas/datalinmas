@@ -4594,11 +4594,16 @@ def proses_cek_aslinmas_realtime(remote_diminta: str, rekap: Path, *,
                 status, detail, info = status2, detail2, info2
             elif status2 == "ERROR":
                 detail = f"{detail} | {detail2}"
+        tgl_ddmmyyyy = dob_ddmmyyyy or ""
+        if not tgl_ddmmyyyy:
+            iso = dob_iso_nik or dob_iso_row or tanggal_rapi(row.get("tanggal_lahir"))
+            if iso and re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(iso)):
+                tgl_ddmmyyyy = f"{iso[8:10]}{iso[5:7]}{iso[0:4]}"
         return {
             "Nama": row.get("nama", ""),
             "NIK": nik,
-            "Tanggal Lahir": dob_iso_nik or dob_iso_row or teks(row.get("tanggal_lahir")),
-            "Password Login (DDMMYYYY)": dob_ddmmyyyy or "",
+            "Tanggal Lahir": tgl_ddmmyyyy,
+            "Password Login (DDMMYYYY)": dob_ddmmyyyy or tgl_ddmmyyyy,
             "Desa": row.get("desa", ""),
             "Kecamatan": row.get("kecamatan", ""),
             "Status ASLINMAS": "TERDAFTAR" if status == "TERDAFTAR" else ("BELUM" if status == "BELUM" else "ERROR"),
