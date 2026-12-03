@@ -2383,6 +2383,49 @@ ASL_OPSI = {
                  "AKTIVIS", "SIMPATISAN"],
 }
 
+ASL_WILAYAH_PONOROGO = {
+    "BABADAN": ["Babadan", "Bareng", "Cekok", "Gupolo", "Japan", "Kadipaten", "Kertosari", "Lembah", "Ngunut", "Patihan Wetan", "Polorejo", "Pondok", "Purwosari", "Sukosari", "Trisono"],
+    "BADEGAN": ["Badegan", "Bandaralim", "Biting", "Dayakan", "Kapuran", "Karangan", "Karangjoho", "Tanjunggunung", "Tanjungrejo", "Watubonang"],
+    "BALONG": ["Bajang", "Balong", "Bulak", "Bulu Kidul", "Dadapan", "Jalen", "Karangan", "Karangmojo", "Karangpatihan", "Muneng", "Ngampel", "Ngendut", "Ngraket", "Ngumpul", "Pandak", "Purworejo", "Sedarat", "Singkil", "Sumberejo", "Tatung"],
+    "BUNGKAL": ["Bancar", "Bedikulon", "Bediwetan", "Bekare", "Belang", "Bungkal", "Bungu", "Kalisat", "Ketonggo", "Koripan", "Kunti", "Kupuk", "Kwajon", "Munggu", "Nambak", "Padas", "Pager", "Pelem", "Sambilawang"],
+    "JAMBON": ["Blembem", "Bringinan", "Bulu Lor", "Jambon", "Jonggol", "Karanglo Kidul", "Krebet", "Menang", "Poko", "Pulosari", "Sendang", "Sidoharjo", "Srandil"],
+    "JENANGAN": ["Jenangan", "Jimbe", "Kemiri", "Mrican", "Nglayang", "Ngrupit", "Panjeng", "Paringan", "Pintu", "Plalangan", "Sedah", "Semanding", "Setono", "Singosaren", "Sraten", "Tanjungsari", "Wates"],
+    "JETIS": ["Coper", "Jetis", "Josari", "Karanggebang", "Kradenan", "Kutu Kulon", "Kutu Wetan", "Mojomati", "Mojorejo", "Ngasinan", "Tegalsari", "Turi", "Winong", "Wonoketro"],
+    "KAUMAN": ["Bringin", "Carat", "Ciluk", "Gabel", "Kauman", "Maron", "Nglarangan", "Ngrandu", "Nongkodono", "Pengkol", "Plosojenar", "Semanding", "Somoroto", "Sukosari", "Tegalombo", "Tosanan"],
+    "MLARAK": ["Bajang", "Candi", "Gandu", "Gontor", "Jabung", "Joresan", "Kaponan", "Mlarak", "Nglumpang", "Ngrukem", "Serangan", "Siwalan", "Suren", "Totokan", "Tugu"],
+    "NGEBEL": ["Gondowido", "Ngebel", "Ngrogung", "Pupus", "Sahang", "Sempu", "Talun", "Wagir Lor"],
+    "NGRAYUN": ["Baosan Kidul", "Baosan Lor", "Binade", "Cepoko", "Gedangan", "Mrayan", "Ngrayun", "Selur", "Sendang", "Temon", "Wonodadi"],
+    "PONOROGO": ["Bangunsari", "Banyudono", "Beduri", "Brotonegaran", "Cokromenggalan", "Jingglong", "Kauman", "Keniten", "Kepatihan", "Mangkujayan", "Nologaten", "Paju", "Pakunden", "Pinggirsari", "Purbosuman", "Surodikraman", "Tamanarum", "Tambakbayan", "Tonatan"],
+    "PUDAK": ["Banjarejo", "Bareng", "Krisik", "Pudak Kulon", "Pudak Wetan", "Tambang"],
+    "PULUNG": ["Banaran", "Bedrug", "Bekiring", "Karangpatihan", "Kesugihan", "Munggung", "Patik", "Plunturan", "Pomahan", "Pulung", "Pulung Merdiko", "Serag", "Sidoharjo", "Singgahan", "Tegalrejo", "Wagir Kidul", "Wayang", "Wotan"],
+    "SAMBIT": ["Bancangan", "Bangsalan", "Bedingin", "Besuki", "Bulu", "Campurejo", "Campursari", "Gajah", "Jrakah", "Kemuning", "Maguwan", "Ngadisanan", "Nglewan", "Sambit", "Wilangan", "Wringinanom"],
+    "SAMPUNG": ["Carangrejo", "Gelangkulon", "Glinggang", "Jenangan", "Karangwaluh", "Kunti", "Nglurup", "Pagerukir", "Pohijo", "Ringinputih", "Sampung", "Tulung"],
+    "SAWOO": ["Bondrang", "Grogol", "Ketro", "Kori", "Ngindeng", "Pangkal", "Prayungan", "Sawoo", "Sriti", "Temon", "Tempuran", "Tugurejo", "Tumpak Pelem", "Tumpuk"],
+    "SIMAN": ["Beton", "Brahu", "Demangan", "Jarak", "Kepuhrubuh", "Madusari", "Mangunsuman", "Manuk", "Ngabar", "Patihan Kidul", "Pijeran", "Ronosentanan", "Ronowijayan", "Sawuh", "Sekaran", "Siman", "Tajug", "Tranjang"],
+    "SLAHUNG": ["Broto", "Caluk", "Crabak", "Duri", "Galak", "Gombang", "Gundik", "Janti", "Jebeng", "Kambeng", "Menggare", "Mojopitu", "Nailan", "Ngilo-Ilo", "Ngloning", "Plancungan", "Senepo", "Simo", "Slahung", "Truneng", "Tugurejo", "Wates"],
+    "SOOKO": ["Bedoho", "Jurug", "Klepu", "Ngadirojo", "Sooko", "Suru"],
+    "SUKOREJO": ["Bangunrejo", "Gandukepuh", "Gegeran", "Gelang Lor", "Golan", "Kalimalang", "Karanglo Lor", "Kedungbanteng", "Kranggan", "Lengkong", "Morosari", "Nambangrejo", "Nampan", "Prajegan", "Serangan", "Sidorejo", "Sragi", "Sukorejo"],
+}
+
+def _asl_norm_wilayah(s: str) -> str:
+    return re.sub(r"[^A-Z0-9]", "", str(s or "").upper().strip())
+
+_ASL_KEC_MAP = {_asl_norm_wilayah(k): k for k in ASL_WILAYAH_PONOROGO}
+_ASL_KEL_MAP = {nk: {_asl_norm_wilayah(d): d for d in ds}
+                for nk, ds in ((_asl_norm_wilayah(k), v) for k, v in ASL_WILAYAH_PONOROGO.items())}
+
+
+def asl_canon_kecamatan(nama: str) -> str:
+    k = _asl_norm_wilayah(nama)
+    return _ASL_KEC_MAP.get(k, str(nama or "").strip())
+
+
+def asl_canon_kelurahan(kecamatan: str, nama: str) -> str:
+    nk = _asl_norm_wilayah(kecamatan)
+    nd = _asl_norm_wilayah(nama)
+    return _ASL_KEL_MAP.get(nk, {}).get(nd, str(nama or "").strip())
+
+
 ASL_LOCK = threading.Lock()
 ASL_PREP_CACHE: dict[tuple[str, str], Path | None] = {}
 ASL_UPLOAD_CACHE = Path(tempfile.gettempdir()) / "aslinmas_upload_cache"
@@ -2697,10 +2740,11 @@ def asl_build_payload(row: dict) -> dict:
         "no_hp": hp,
         # Email sengaja dikosongkan agar tidak bentrok dengan akun ASLINMAS lain.
         "email": "",
-        "provinsi": teks(row.get("provinsi") or ASL_DEFAULTS["provinsi"]).strip(),
-        "kabupaten": teks(row.get("kabupaten") or ASL_DEFAULTS["kabupaten"]).strip(),
-        "kecamatan": teks(row.get("kecamatan")).strip(),
-        "kelurahan": teks(row.get("desa") or row.get("kelurahan")).strip(),
+        "provinsi": ASL_DEFAULTS["provinsi"],
+        "kabupaten": ASL_DEFAULTS["kabupaten"],
+        "kecamatan": asl_canon_kecamatan(teks(row.get("kecamatan")).strip()),
+        "kelurahan": asl_canon_kelurahan(teks(row.get("kecamatan")).strip(),
+                                         teks(row.get("desa") or row.get("kelurahan")).strip()),
         "alamat": teks(row.get("alamat")).strip() or "-",
         "tingkat_kepengurusan": asl_map_opsi(
             row.get("tingkat_kepengurusan") or ASL_DEFAULTS["tingkat_kepengurusan"],
@@ -4790,18 +4834,26 @@ def asl_perbaiki_profil_kabupaten(sesi: AslSesi, nik: str, row: dict) -> dict:
 
     kab_sebelum = teks(anggota.get("kabupaten")).strip()
     prov_sebelum = teks(anggota.get("provinsi")).strip()
+    kec_sebelum = teks(anggota.get("kecamatan")).strip()
+    kel_sebelum = teks(anggota.get("kelurahan")).strip()
     target_kab = "KAB. PONOROGO"
     target_prov = "JAWA TIMUR"
 
-    if kab_sebelum.upper() == target_kab and prov_sebelum.upper() == target_prov:
+    kec_raw = teks(anggota.get("kecamatan") or row.get("kecamatan")).strip()
+    kel_raw = teks(anggota.get("kelurahan") or row.get("desa") or row.get("kelurahan")).strip()
+    kec_canon = asl_canon_kecamatan(kec_raw)
+    kel_canon = asl_canon_kelurahan(kec_raw, kel_raw)
+
+    if (kab_sebelum.upper() == target_kab and prov_sebelum.upper() == target_prov
+            and kec_sebelum == kec_canon and kel_sebelum == kel_canon):
         return {"nik": nik, "status": "SKIP", "alasan": "sudah benar", "kab_sebelum": kab_sebelum}
 
     data = {
         "section": "alamat",
         "provinsi": target_prov,
         "kabupaten": target_kab,
-        "kecamatan": teks(anggota.get("kecamatan") or row.get("kecamatan")).strip(),
-        "kelurahan": teks(anggota.get("kelurahan") or row.get("desa") or row.get("kelurahan")).strip(),
+        "kecamatan": kec_canon,
+        "kelurahan": kel_canon,
         "alamat": teks(anggota.get("alamat") or row.get("alamat")).strip() or "-",
     }
     token = sesi.xsrf() or sesi.segarkan()
@@ -4870,25 +4922,31 @@ def proses_perbaiki_aslinmas_kabupaten(remote_diminta: str, rekap: Path, *,
     def _cek_kab(nik: str):
         s = AslSesi()
         st, detail, info_kta = asl_cek_kta(nik, s, percobaan=2)
-        kab = ""
+        kab = prov = kec = kel = ""
         if st == "TERDAFTAR":
             try:
                 kode, html_k, _ = s.get(ASL_KTA_URL + "?nomor=" + urllib.parse.quote(nik), timeout=30)
                 ang = asl_props(html_k).get("anggota") or {}
                 kab = teks(ang.get("kabupaten")).strip()
+                prov = teks(ang.get("provinsi")).strip()
+                kec = teks(ang.get("kecamatan")).strip()
+                kel = teks(ang.get("kelurahan")).strip()
             except Exception:
-                kab = ""
-        return nik, st, kab, detail
+                pass
+        return nik, st, kab, prov, kec, kel, detail
 
     cek_workers = min(20, max(1, workers * 5))
     with ThreadPoolExecutor(max_workers=cek_workers) as ex:
         futs = {ex.submit(_cek_kab, nik): nik for nik in nik_list}
         for fut in as_completed(futs):
-            nik, st, kab, detail = fut.result()
+            nik, st, kab, prov, kec, kel, detail = fut.result()
             with lock:
                 selesai_cek += 1
                 if st == "TERDAFTAR":
-                    if kab.upper() == "KAB. PONOROGO":
+                    kec_c = asl_canon_kecamatan(kec)
+                    kel_c = asl_canon_kelurahan(kec, kel)
+                    if (kab.upper() == "KAB. PONOROGO" and prov.upper() == "JAWA TIMUR"
+                            and kec == kec_c and kel == kel_c):
                         sudah_benar += 1
                     else:
                         perlu_perbaiki.append(nik)
