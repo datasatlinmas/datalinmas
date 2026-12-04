@@ -29,9 +29,9 @@ jobs:
     timeout-minutes: 360
     strategy:
       fail-fast: false
-      max-parallel: 6
+      max-parallel: 10
       matrix:
-        shard: [0, 1, 2, 3, 4, 5]
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
 
     steps:
       - name: Checkout
@@ -73,7 +73,7 @@ jobs:
             --aslinmas-limit "${{ inputs.limit }}" \
             --aslinmas-only-nik "${{ inputs.only_nik }}" \
             --aslinmas-shard-index "${{ matrix.shard }}" \
-            --aslinmas-shard-total "6"
+            --aslinmas-shard-total "10"
 
       - name: Ringkasan
         if: always()
