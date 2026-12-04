@@ -27,6 +27,11 @@ jobs:
   perbaiki-aslinmas:
     runs-on: ubuntu-latest
     timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5]
 
     steps:
       - name: Checkout
@@ -66,11 +71,14 @@ jobs:
           python3 -u sinkron_semua.py perbaiki-aslinmas \
             --aslinmas-workers "${{ inputs.workers }}" \
             --aslinmas-limit "${{ inputs.limit }}" \
-            --aslinmas-only-nik "${{ inputs.only_nik }}"
+            --aslinmas-only-nik "${{ inputs.only_nik }}" \
+            --aslinmas-shard-index "${{ matrix.shard }}" \
+            --aslinmas-shard-total "6"
 
       - name: Ringkasan
         if: always()
         run: |
+          echo "### Shard ${{ matrix.shard }}" >> "$GITHUB_STEP_SUMMARY"
           if [ -f bulklinmas/ringkasan_perbaikan_aslinmas.md ]; then
             cat bulklinmas/ringkasan_perbaikan_aslinmas.md >> "$GITHUB_STEP_SUMMARY"
           fi
@@ -79,7 +87,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: perbaikan-aslinmas-${{ github.run_id }}
+          name: perbaikan-aslinmas-${{ github.run_id }}-shard-${{ matrix.shard }}
           path: |
             bulklinmas/laporan_status_realtime/perbaikan_kabupaten_aslinmas_latest.csv
             bulklinmas/laporan_status_realtime/perbaikan_kabupaten_aslinmas_*.csv

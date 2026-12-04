@@ -4474,10 +4474,27 @@ def _load_rows_cek(rekap: Path, remote_diminta: str, *, limit: int = 0, only_nik
         catat(f"Remote Drive tidak tersedia: {e}")
         remote = ""
 
-    # 1) Coba baca Rekap "Data Semua Kecamatan" dulu (cepat)
-    if rekap.is_file():
+    # 1) Refresh Rekap utama dari Drive agar selalu terbaru, lalu baca "Data Semua Kecamatan"
+    rekap_sumber = rekap
+    if remote and not remote.startswith("("):
+        for kandidat in [
+            f"{remote}:DATA SATLINMAS PONOROGO/Rekap Pendataan Satlinmas - Kabupaten Ponorogo (Utama).xlsx",
+            f"{remote}:Rekap Pendataan Satlinmas - Kabupaten Ponorogo (Utama).xlsx",
+        ]:
+            try:
+                rekap.parent.mkdir(parents=True, exist_ok=True)
+                tmp_rekap = rekap.with_suffix(".drive.xlsx")
+                subprocess.run(["rclone", "copyto", kandidat, str(tmp_rekap)], check=True, capture_output=True, text=True, timeout=180)
+                if tmp_rekap.exists() and tmp_rekap.stat().st_size > 0:
+                    rekap_sumber = tmp_rekap
+                    baik(f"Rekap utama diperbarui dari Drive: {kandidat}")
+                    break
+            except Exception:
+                pass
+
+    if rekap_sumber.is_file():
         try:
-            baris = baca_baris_kecamatan(rekap, "")
+            baris = baca_baris_kecamatan(rekap_sumber, "")
             if baris:
                 info(f"Data Rekap terbaca: {len(baris)} baris")
         except Exception as e:
@@ -4486,7 +4503,7 @@ def _load_rows_cek(rekap: Path, remote_diminta: str, *, limit: int = 0, only_nik
     # 2) Lengkapi dari spreadsheet per-kecamatan via rclone (tanpa lampiran)
     if remote:
         try:
-            daftar_kec = baca_semua_kecamatan(rekap)
+            daftar_kec = baca_semua_kecamatan(rekap_sumber)
         except Exception:
             daftar_kec = []
         if daftar_kec:
@@ -4764,10 +4781,10 @@ def asl_login_anggota(sesi: AslSesi, nik: str, password: str) -> tuple[bool, str
         pass
     token = sesi.xsrf() or sesi.segarkan()
     body = json.dumps({"identifier": nik, "password": password, "remember": False}).encode("utf-8")
-    kode, teks_resp = 0, ""
+    kode, teks_resp, hdr = 0, "", {}
     for attempt in range(10):
         try:
-            kode, teks_resp, _ = sesi.post(
+            kode, teks_resp, hdr = sesi.post(
                 "https://aslinmas.id/anggota/login",
                 body,
                 headers={
@@ -4780,11 +4797,27 @@ def asl_login_anggota(sesi: AslSesi, nik: str, password: str) -> tuple[bool, str
                 timeout=45,
             )
             if kode == 429:
-                tunggu = min(120, 30 * (attempt + 1))
+                ra_raw = ""
+                for hk, hv in (hdr or {}).items():
+                    if str(hk).lower() == "retry-after":
+                        ra_raw = str(hv).strip()
+                        break
+                try:
+                    tunggu = max(15, int(ra_raw) + 2)
+                except Exception:
+                    tunggu = min(120, 30 * (attempt + 1))
                 time.sleep(tunggu)
+                try:
+                    sesi.get("https://aslinmas.id/anggota", timeout=45)
+                except Exception:
+                    pass
                 token = sesi.xsrf() or sesi.segarkan()
                 continue
             if kode in (419, 403):
+                try:
+                    sesi.get("https://aslinmas.id/anggota", timeout=45)
+                except Exception:
+                    pass
                 token = sesi.xsrf() or sesi.segarkan()
                 time.sleep(2)
                 continue
@@ -4793,6 +4826,8 @@ def asl_login_anggota(sesi: AslSesi, nik: str, password: str) -> tuple[bool, str
             if attempt == 9:
                 return False, f"login error: {e}"
             time.sleep(5 * (attempt + 1))
+    if kode == 429:
+        return False, "login gagal (http 429 rate limit)"
     # Verifikasi login: halaman edit harus mengembalikan props anggota
     try:
         kode2, html2, _ = sesi.get("https://aslinmas.id/anggota/portal/edit", timeout=45)
@@ -4800,7 +4835,7 @@ def asl_login_anggota(sesi: AslSesi, nik: str, password: str) -> tuple[bool, str
         anggota = props.get("anggota") or {}
         if kode2 == 200 and isinstance(anggota, dict) and str(anggota.get("nik") or "").strip() == nik:
             return True, "ok"
-        # Coba deteksi pesan error JSON
+        # Coba deteksi pesan error JSON / Inertia
         if teks_resp.strip().startswith("{"):
             try:
                 msg = json.loads(teks_resp)
@@ -4808,19 +4843,39 @@ def asl_login_anggota(sesi: AslSesi, nik: str, password: str) -> tuple[bool, str
                 return False, f"login ditolak: {str(err)[:180]}"
             except Exception:
                 pass
+        errs = props.get("errors")
+        if errs:
+            return False, f"login ditolak: {str(errs)[:180]}"
         return False, f"login gagal (http {kode}/{kode2})"
     except Exception as e:
         return False, f"verifikasi login error: {e}"
 
 
 def asl_perbaiki_profil_kabupaten(sesi: AslSesi, nik: str, row: dict) -> dict:
-    """Login sebagai anggota dan perbaiki provinsi/kabupaten ke nilai kanonik Ponorogo."""
+    """Login sebagai anggota dan perbaiki provinsi/kabupaten/kecamatan/kelurahan ke nilai kanonik."""
+    kandidat_pw: list[str] = []
     try:
-        _, password = asl_parse_nik_dob(nik)
+        _, pw_nik = asl_parse_nik_dob(nik)
+        kandidat_pw.append(pw_nik)
     except Exception as e:
-        return {"nik": nik, "status": "GAGAL", "alasan": f"NIK tidak valid: {e}"}
+        pw_nik = ""
+        err_nik = str(e)
+    iso_row = asl_tanggal_iso(row.get("tanggal_lahir"))
+    if iso_row and len(iso_row) == 10:
+        pw_row = f"{iso_row[8:10]}{iso_row[5:7]}{iso_row[0:4]}"
+        if pw_row not in kandidat_pw:
+            kandidat_pw.append(pw_row)
+    if not kandidat_pw:
+        return {"nik": nik, "status": "GAGAL", "alasan": f"NIK/DOB tidak valid: {err_nik}"}
 
-    ok, msg = asl_login_anggota(sesi, nik, password)
+    ok, msg = False, ""
+    for idx_pw, password in enumerate(kandidat_pw):
+        if idx_pw > 0:
+            time.sleep(13.0)
+            sesi = AslSesi()
+        ok, msg = asl_login_anggota(sesi, nik, password)
+        if ok or "429" in msg:
+            break
     if not ok:
         return {"nik": nik, "status": "GAGAL", "alasan": msg}
 
@@ -4879,20 +4934,25 @@ def asl_perbaiki_profil_kabupaten(sesi: AslSesi, nik: str, row: dict) -> dict:
         a2 = asl_props(html2).get("anggota") or {}
         kab_sesudah = teks(a2.get("kabupaten")).strip()
         prov_sesudah = teks(a2.get("provinsi")).strip()
+        kec_sesudah = teks(a2.get("kecamatan")).strip()
+        kel_sesudah = teks(a2.get("kelurahan")).strip()
     except Exception as e:
         return {"nik": nik, "status": "GAGAL", "alasan": f"verifikasi error: {e}", "kab_sebelum": kab_sebelum}
 
-    if kab_sesudah.upper() == target_kab and prov_sesudah.upper() == target_prov:
-        return {"nik": nik, "status": "OK", "alasan": f"{kab_sebelum} -> {kab_sesudah}",
+    if (kab_sesudah.upper() == target_kab and prov_sesudah.upper() == target_prov
+            and kec_sesudah == kec_canon and kel_sesudah == kel_canon):
+        return {"nik": nik, "status": "OK",
+                "alasan": f"{kab_sebelum}/{kec_sebelum}/{kel_sebelum} -> {kab_sesudah}/{kec_sesudah}/{kel_sesudah}",
                 "kab_sebelum": kab_sebelum, "kab_sesudah": kab_sesudah}
     return {"nik": nik, "status": "GAGAL",
-            "alasan": f"masih belum berubah (http {kode}): {kab_sesudah}",
+            "alasan": f"masih belum berubah (http {kode}): {prov_sesudah}/{kab_sesudah}/{kec_sesudah}/{kel_sesudah}",
             "kab_sebelum": kab_sebelum, "kab_sesudah": kab_sesudah}
 
 
 def proses_perbaiki_aslinmas_kabupaten(remote_diminta: str, rekap: Path, *,
                                        workers: int = 1, limit: int = 0,
-                                       only_nik: set[str] | None = None) -> int:
+                                       only_nik: set[str] | None = None,
+                                       shard_index: int = 0, shard_total: int = 1) -> int:
     """Perbaiki kabupaten/provinsi anggota ASLINMAS Ponorogo yang sudah terlanjur salah.
 
     Login per anggota (password DDMMYYYY dari NIK), lalu update alamat ke
@@ -4966,7 +5026,15 @@ def proses_perbaiki_aslinmas_kabupaten(remote_diminta: str, rekap: Path, *,
         baik("Tidak ada yang perlu diperbaiki.")
         return 0
 
-    # Perbaiki satu per satu (aman)
+    perlu_perbaiki.sort()
+    if shard_total > 1:
+        perlu_perbaiki = [n for idx, n in enumerate(perlu_perbaiki) if idx % shard_total == shard_index]
+        info(f"Shard {shard_index + 1}/{shard_total}: {len(perlu_perbaiki)} NIK pada shard ini")
+        if not perlu_perbaiki:
+            baik("Shard ini kosong, tidak ada yang perlu diperbaiki.")
+            return 0
+
+    # Perbaiki satu per satu dengan jeda 13 detik agar aman di bawah limit 5 login/menit
     hasil_rows = []
     ok_n = gagal_n = 0
     for i, nik in enumerate(perlu_perbaiki, 1):
@@ -4984,10 +5052,11 @@ def proses_perbaiki_aslinmas_kabupaten(remote_diminta: str, rekap: Path, *,
             gagal_n += 1
         if i % 10 == 0 or i == len(perlu_perbaiki) or r["status"] != "SKIP":
             info(f"Perbaiki {i}/{len(perlu_perbaiki)} | OK={ok_n} GAGAL={gagal_n} | {nik} {r['status']} {r.get('alasan','')[:80]}")
-        if "429" in str(r.get("alasan", "")):
-            time.sleep(30)
-        else:
-            time.sleep(2.0)
+        if i < len(perlu_perbaiki):
+            if "429" in str(r.get("alasan", "")):
+                time.sleep(35)
+            else:
+                time.sleep(13.0)
 
     # Simpan laporan
     laporan_dir = HERE / "laporan_status_realtime"
@@ -5094,6 +5163,10 @@ def buat_parser() -> argparse.ArgumentParser:
                         help="proses NIK tertentu saja (pisah koma)")
     parser.add_argument("--aslinmas-dry-run", action="store_true",
                         help="hanya cek KTA, tidak mendaftarkan")
+    parser.add_argument("--aslinmas-shard-index", type=int, default=0,
+                        help="indeks shard 0-based untuk perbaiki-aslinmas")
+    parser.add_argument("--aslinmas-shard-total", type=int, default=1,
+                        help="total shard paralel untuk perbaiki-aslinmas")
     return parser
 
 def main(argv: list[str] | None = None) -> int:
@@ -5191,6 +5264,8 @@ def main(argv: list[str] | None = None) -> int:
                 workers=(args.aslinmas_workers if args.aslinmas_workers != 10 else 1),
                 limit=args.aslinmas_limit,
                 only_nik=only_nik,
+                shard_index=max(0, args.aslinmas_shard_index),
+                shard_total=max(1, args.aslinmas_shard_total),
             )
         if args.perintah == "bersihkan":
             bersihkan_sampah(kering=False)
