@@ -4975,7 +4975,13 @@ def proses_perbaiki_aslinmas_kabupaten(remote_diminta: str, rekap: Path, *,
         return 1
 
     rows_by_nik = {nik_rapi(r.get("nik")): r for r in rows}
-    nik_list = list(rows_by_nik.keys())
+    nik_list = sorted(rows_by_nik.keys())
+    if shard_total > 1:
+        nik_list = [n for idx, n in enumerate(nik_list) if idx % shard_total == shard_index]
+        info(f"Shard {shard_index + 1}/{shard_total}: {len(nik_list)} NIK kandidat pada shard ini")
+        if not nik_list:
+            baik("Shard ini kosong, tidak ada kandidat.")
+            return 0
     hasil("Total NIK kandidat", len(nik_list))
 
     # Cek KTA dulu untuk mengetahui mana yang TERDAFTAR dan kabupatennya salah
@@ -5035,12 +5041,6 @@ def proses_perbaiki_aslinmas_kabupaten(remote_diminta: str, rekap: Path, *,
         return 0
 
     perlu_perbaiki.sort()
-    if shard_total > 1:
-        perlu_perbaiki = [n for idx, n in enumerate(perlu_perbaiki) if idx % shard_total == shard_index]
-        info(f"Shard {shard_index + 1}/{shard_total}: {len(perlu_perbaiki)} NIK pada shard ini")
-        if not perlu_perbaiki:
-            baik("Shard ini kosong, tidak ada yang perlu diperbaiki.")
-            return 0
 
     # Perbaiki satu per satu dengan jeda 13 detik agar aman di bawah limit 5 login/menit
     hasil_rows = []
