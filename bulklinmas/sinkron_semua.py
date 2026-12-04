@@ -4854,17 +4854,25 @@ def asl_login_anggota(sesi: AslSesi, nik: str, password: str) -> tuple[bool, str
 def asl_perbaiki_profil_kabupaten(sesi: AslSesi, nik: str, row: dict) -> dict:
     """Login sebagai anggota dan perbaiki provinsi/kabupaten/kecamatan/kelurahan ke nilai kanonik."""
     kandidat_pw: list[str] = []
+    def _tambah_kandidat_iso(iso: str) -> None:
+        if not iso or len(iso) != 10:
+            return
+        yyyy, mm, dd = iso[0:4], iso[5:7], iso[8:10]
+        for cand in (f"{dd}{mm}{yyyy}", f"{mm}{dd}{yyyy}", f"{yyyy}{mm}{dd}", iso):
+            if cand not in kandidat_pw:
+                kandidat_pw.append(cand)
+
     try:
-        _, pw_nik = asl_parse_nik_dob(nik)
-        kandidat_pw.append(pw_nik)
+        iso_nik, _ = asl_parse_nik_dob(nik)
+        _tambah_kandidat_iso(iso_nik)
+        err_nik = ""
     except Exception as e:
-        pw_nik = ""
         err_nik = str(e)
     iso_row = asl_tanggal_iso(row.get("tanggal_lahir"))
-    if iso_row and len(iso_row) == 10:
-        pw_row = f"{iso_row[8:10]}{iso_row[5:7]}{iso_row[0:4]}"
-        if pw_row not in kandidat_pw:
-            kandidat_pw.append(pw_row)
+    if iso_row:
+        _tambah_kandidat_iso(iso_row)
+    if nik and nik not in kandidat_pw:
+        kandidat_pw.append(nik)
     if not kandidat_pw:
         return {"nik": nik, "status": "GAGAL", "alasan": f"NIK/DOB tidak valid: {err_nik}"}
 
